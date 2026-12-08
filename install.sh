@@ -1,23 +1,24 @@
 #!/usr/bin/env bash
-# Installe Claude GUI pour l'utilisateur courant (Fedora).
+# Installs Claude GUI for the current user (Fedora).
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
-echo "→ Dépendances (GTK4, libadwaita, PyGObject)…"
-sudo dnf install -y python3-gobject gtk4 libadwaita
+echo "→ Dependencies (GTK4, libadwaita, PyGObject, fonts)…"
+sudo dnf install -y python3-gobject python3-cairo gtk4 libadwaita librsvg2 \
+  rsms-inter-fonts google-noto-serif-fonts
 
-echo "→ Copie de l'application…"
+echo "→ Copying the app…"
 install -Dm755 "$DIR/claude_gui.py" "$HOME/.local/share/claude-gui/claude_gui.py"
 mkdir -p "$HOME/.local/bin"
 ln -sf "$HOME/.local/share/claude-gui/claude_gui.py" "$HOME/.local/bin/claude-gui"
 
-echo "→ Raccourci dans le menu des applications…"
+echo "→ Adding a launcher to the applications menu…"
 mkdir -p "$HOME/.local/share/applications"
 cat > "$HOME/.local/share/applications/io.github.claudegui.ClaudeGui.desktop" <<DESK
 [Desktop Entry]
 Type=Application
 Name=Claude
-Comment=Interface graphique pour Claude Code
+Comment=Desktop interface for Claude Code
 Exec=/usr/bin/python3 $HOME/.local/share/claude-gui/claude_gui.py
 Icon=user-available-symbolic
 Terminal=false
@@ -28,9 +29,9 @@ update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 
 if ! command -v claude >/dev/null && [ ! -x "$HOME/.local/bin/claude" ]; then
   echo
-  echo "⚠ Claude Code n'est pas installé. Fais :"
+  echo "⚠ Claude Code is not installed. Run:"
   echo "    curl -fsSL https://claude.ai/install.sh | bash"
-  echo "    claude        # une seule fois, pour te connecter"
+  echo "    claude        # once, to sign in"
 fi
 echo
-echo "✔ Installé. Cherche « Claude » dans le menu, ou lance : claude-gui"
+echo "✔ Installed. Look for \"Claude\" in your applications menu, or run: claude-gui"

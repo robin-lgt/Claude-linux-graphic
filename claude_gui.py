@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Claude GUI — une interface graphique GTK4/libadwaita pour Claude Code.
+"""Claude GUI — a GTK4 desktop interface for Claude Code (Linux).
 
-Elle pilote la commande `claude` en mode headless (--print + stream-json),
-donc elle utilise ta connexion Claude Code existante (abonnement ou clé API).
+Drives the `claude` command in headless mode (--print + stream-json),
+so it uses your existing Claude Code login (subscription or API key).
 """
 
 import json
@@ -19,59 +19,349 @@ import uuid
 import gi
 
 gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 APP_ID = "io.github.claudegui.ClaudeGui"
 CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "claude-gui")
 SESSIONS_FILE = os.path.join(CONFIG_DIR, "sessions.json")
+CHAT_DIR = os.path.join(GLib.get_user_data_dir(), "claude-gui", "chat")
 
-PERMISSION_MODES = [
-    ("default", "Demander (refuse ce qui n'est pas autorisé)"),
-    ("acceptEdits", "Accepter les modifications de fichiers"),
-    ("plan", "Mode plan (lecture seule)"),
-    ("auto", "Auto"),
-    ("bypassPermissions", "Tout autoriser (attention)"),
+# Palette
+BG_MAIN = "#191919"
+BG_SIDE = "#1f1f1f"
+FG = "#efefef"
+FG_DIM = "#9c9c9c"
+GREEN = "#32d74b"
+RED = "#ff6b6b"
+ACCENT = "#257de0"
+
+PERMS = [
+    ("auto", "Auto", "Claude decides, risky actions are blocked"),
+    ("acceptEdits", "Auto-edit", "Edits files without asking"),
+    ("default", "Ask", "Denies anything not already allowed"),
+    ("plan", "Plan", "Read-only: Claude proposes a plan"),
+    ("bypassPermissions", "Unrestricted", "Everything is allowed (careful)"),
 ]
 MODELS = [
-    ("", "Modèle par défaut"),
-    ("opus", "Opus"),
-    ("sonnet", "Sonnet"),
-    ("haiku", "Haiku"),
+    ("", "Default", "The model configured in Claude Code"),
+    ("opus", "Opus", "Most capable"),
+    ("sonnet", "Sonnet", "Fast and balanced"),
+    ("haiku", "Haiku", "Fastest"),
+]
+EFFORTS = [
+    ("", "Default", "Default effort level"),
+    ("low", "Low", "Quick answers"),
+    ("medium", "Medium", "Balanced"),
+    ("high", "High", "Thinks more"),
+    ("xhigh", "Extra high", "For hard tasks"),
+    ("max", "Max", "Maximum effort"),
 ]
 
-CSS = """
-.bubble-user {
-  background: alpha(@accent_bg_color, 0.18);
-  border-radius: 14px;
-  padding: 10px 14px;
-}
-.bubble-assistant { padding: 4px 6px; }
-.codeblock {
-  background: alpha(@view_fg_color, 0.07);
-  border-radius: 8px;
-  padding: 8px 10px;
-}
-.codeblock label { font-family: monospace; }
-.tool-row {
-  background: alpha(@view_fg_color, 0.05);
-  border-radius: 8px;
-  padding: 4px 10px;
-}
-.tool-row label { font-family: monospace; font-size: 0.9em; }
-.result-line { font-size: 0.85em; }
-.error-text { color: @error_color; }
-.prompt-box {
-  border-radius: 12px;
-  padding: 6px;
-  background: @view_bg_color;
-  border: 1px solid alpha(@view_fg_color, 0.15);
-}
+CSS = f"""
+* {{
+  font-family: "Inter", "Noto Sans", "Cantarell", sans-serif;
+  -gtk-icon-shadow: none;
+}}
+window.claude, window.claude > contents {{ background-color: {BG_MAIN}; color: {FG}; }}
+.main {{ background-color: {BG_MAIN}; }}
+.sidebar {{ background-color: {BG_SIDE}; border-right: 1px solid #303030; }}
+.rightpanel {{ background-color: {BG_MAIN}; border-left: 1px solid #303030; }}
+.topbar {{ border-bottom: 1px solid #353535; min-height: 43px; }}
+.serif-title {{
+  font-family: "Tiempos Headline", "Source Serif 4", "Source Serif Pro", "Noto Serif",
+               "DejaVu Serif", serif;
+  font-size: 22px; font-weight: 500; color: {FG};
+}}
+.welcome {{
+  font-family: "Tiempos Headline", "Source Serif 4", "Source Serif Pro", "Noto Serif",
+               "DejaVu Serif", serif;
+  font-size: 34px; font-weight: 400; color: {FG};
+}}
+label {{ color: {FG}; font-weight: 400; }}
+button label, button {{ font-weight: 400; }}
+.dim {{ color: {FG_DIM}; }}
+.small {{ font-size: 13px; }}
+.title15 {{ font-size: 15px; }}
+.sect, button .sect {{ font-size: 14px; font-weight: 600; }}
+
+button.flat, button.ib, button.nav, button.pill, button.seg, menubutton > button,
+button.link-row, button.menuitem {{
+  background: none; box-shadow: none; border: none; outline: none;
+  min-height: 0; min-width: 0; color: {FG};
+}}
+button.ib {{ padding: 6px; border-radius: 8px; }}
+button.ib:hover, menubutton.ib > button:hover {{ background-color: #2a2a2a; }}
+menubutton.ib > button {{ padding: 6px; border-radius: 8px; }}
+button.nav {{ padding: 7px 10px; border-radius: 8px; font-size: 15px; }}
+button.nav:hover, button.nav.active {{ background-color: #2a2a2a; }}
+.badge {{
+  background-color: #2a2a2a; color: {FG_DIM}; border-radius: 7px;
+  padding: 1px 7px; font-size: 12px;
+}}
+.segment {{ background-color: #2a2a2a; border-radius: 10px; padding: 3px; }}
+button.seg {{ padding: 5px 7px; border-radius: 8px; }}
+button.seg:checked {{ background-color: #404040; }}
+button.seg:hover:not(:checked) {{ background-color: #333333; }}
+
+list.recents, list.plain {{ background: none; }}
+list.recents row {{
+  border-radius: 8px; padding: 0 2px 0 10px; margin: 1px 0; min-height: 34px;
+  background: none;
+}}
+list.recents row:hover {{ background-color: #2a2a2a; }}
+list.recents row:selected {{ background-color: #404040; }}
+list.recents row .rowmenu {{ opacity: 0; }}
+list.recents row:hover .rowmenu, list.recents row:selected .rowmenu {{ opacity: 1; }}
+list.recents row label {{ font-size: 15px; }}
+list.plain row {{ border-radius: 10px; padding: 10px 12px; background: none; }}
+list.plain row:hover {{ background-color: #252525; }}
+
+button.account {{ background: none; border: none; box-shadow: none; padding: 10px 12px;
+                  border-radius: 10px; }}
+button.account:hover {{ background-color: #2a2a2a; }}
+.avatar {{
+  background-color: #d25f25; color: #fff4ec; border-radius: 999px;
+  min-width: 24px; min-height: 24px; font-size: 12px; font-weight: 600;
+}}
+
+.userbubble {{
+  background-color: #252525; border-radius: 14px; padding: 11px 16px;
+  font-size: 15px;
+}}
+.assistant label {{ font-size: 15px; line-height: 1.5; }}
+.codeblock {{
+  background-color: #141414; border: 1px solid #303030; border-radius: 10px;
+}}
+.codehead {{ border-bottom: 1px solid #2a2a2a; padding: 4px 6px 4px 12px; }}
+.codeblock .code {{ font-family: "JetBrains Mono", "Fira Code", "Source Code Pro",
+                    monospace; font-size: 13px; padding: 10px 12px; line-height: 1.35; }}
+button.toolhead {{
+  background: none; border: none; box-shadow: none; padding: 2px 0; min-height: 0;
+}}
+button.toolhead label {{ font-size: 15px; color: {FG_DIM}; }}
+button.toolhead:hover label.toolsum {{ color: #cfcfcf; }}
+.tooldetail {{
+  border-left: 2px solid #303030; margin-left: 4px; padding: 4px 0 4px 12px;
+}}
+.tooldetail label {{ font-family: "JetBrains Mono", "Source Code Pro", monospace;
+                     font-size: 12.5px; color: {FG_DIM}; }}
+.errortext {{ color: {RED}; font-size: 14px; }}
+
+.composer {{
+  background-color: #303030; border-radius: 18px; padding: 10px 10px 10px 8px;
+  border: 1px solid #3a3a3a;
+}}
+.composer textview, .composer textview text {{
+  background: transparent; color: #f0f0f0; font-size: 15px;
+}}
+.placeholder {{ color: #8a8a8a; font-size: 15px; }}
+menubutton.pill > button, button.pill {{
+  padding: 3px 8px; border-radius: 7px; font-size: 13.5px;
+}}
+menubutton.pill > button:hover, button.pill:hover {{ background-color: #2a2a2a; }}
+button.scrolldown {{
+  background-color: #303030; border: 1px solid #444; border-radius: 999px;
+  padding: 6px; min-width: 0; min-height: 0; box-shadow: none;
+}}
+button.link-row, menubutton.link-row > button {{ padding: 6px 0; border-radius: 6px;
+  background: none; border: none; box-shadow: none; min-height: 0; }}
+button.link-row:hover label, menubutton.link-row > button:hover label {{ color: #ffffff; }}
+.sep {{ background-color: #303030; min-height: 1px; }}
+
+popover > contents {{
+  background-color: #262626; border: 1px solid #3a3a3a; border-radius: 12px;
+  color: {FG}; padding: 6px; box-shadow: 0 8px 24px rgba(0,0,0,.45);
+}}
+popover > arrow {{ background: none; border: none; }}
+button.menuitem {{ padding: 7px 10px; border-radius: 8px; }}
+button.menuitem:hover {{ background-color: #333333; }}
+
+entry.search {{
+  background-color: #252525; border: 1px solid #3a3a3a; border-radius: 12px;
+  color: {FG}; min-height: 44px; font-size: 15px; padding: 0 12px; box-shadow: none;
+}}
+entry.rename {{ background-color: #1a1a1a; color: {FG}; border-radius: 8px;
+               border: 1px solid #444; box-shadow: none; }}
+.viewtitle {{
+  font-family: "Tiempos Headline", "Source Serif 4", "Noto Serif", "DejaVu Serif", serif;
+  font-size: 28px; color: {FG};
+}}
+textview.mono, textview.mono text {{
+  background-color: #141414; color: #d8d8d8;
+  font-family: "JetBrains Mono", "Source Code Pro", monospace; font-size: 13px;
+}}
+button.primary {{
+  background-color: #efefef; color: #191919; border-radius: 10px; padding: 7px 14px;
+  border: none; box-shadow: none;
+}}
+button.primary label {{ color: #191919; }}
+button.primary:hover {{ background-color: #ffffff; }}
+scrollbar {{ background: none; border: none; }}
+scrollbar slider {{ background-color: #444; min-width: 6px; min-height: 6px;
+                    border-radius: 6px; }}
+windowcontrols button {{ background: none; box-shadow: none; color: {FG_DIM};
+                         min-width: 28px; min-height: 28px; padding: 2px; }}
+windowcontrols button:hover {{ background-color: #2a2a2a; color: {FG}; }}
+windowcontrols button image {{ background: none; }}
 """
+
+# --------------------------------------------------------------------------
+# Icons (stroke SVG, "lucide" style)
+# --------------------------------------------------------------------------
+
+ICONS = {
+    "panel-left": '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M8.5 4v16"/>',
+    "panel-right": '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M15.5 4v16"/>',
+    "chat": '<path d="M20.5 11.5a8.5 8.5 0 1 0-4.1 7.3L21 20l-1.3-4.2a8.4 8.4 0 0 0 .8-4.3z"/>',
+    "code": '<path d="m17 16.5 4.5-4.5L17 7.5"/><path d="M7 7.5 2.5 12 7 16.5"/>'
+            '<path d="m14 4-4 16"/>',
+    "plus": '<path d="M12 5v14M5 12h14"/>',
+    "search": '<circle cx="11" cy="11" r="7"/><path d="m20.5 20.5-4.5-4.5"/>',
+    "projects": '<rect x="4" y="10" width="16" height="10.5" rx="2"/><path d="M6 6.5h12"/>'
+                '<path d="M8 3h8"/>',
+    "artifacts": '<rect x="9" y="3" width="11.5" height="14" rx="2"/>'
+                 '<path d="M15 17v2a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2H9"/>',
+    "plug": '<path d="m19 5-3.5 3.5"/><path d="M5 19l3.5-3.5"/>'
+            '<path d="m7 10.5 6.5 6.5-1.8 1.8a4.6 4.6 0 0 1-6.5-6.5z"/>'
+            '<path d="m10.5 7 1.8-1.8a4.6 4.6 0 0 1 6.5 6.5L17 13.5z"/>',
+    "dots": '<circle cx="5" cy="12" r="1.3" fill="C"/><circle cx="12" cy="12" r="1.3" fill="C"/>'
+            '<circle cx="19" cy="12" r="1.3" fill="C"/>',
+    "cloud": '<path d="M17.5 19H9a7 7 0 1 1 6.7-9h1.8a4.5 4.5 0 1 1 0 9z"/>',
+    "folder": '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2'
+              'A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2z"/>',
+    "gear": '<path d="M12.2 2h-.4a2 2 0 0 0-2 2v.2a2 2 0 0 1-1 1.7l-.4.3a2 2 0 0 1-2 0l-.2-.1'
+            'a2 2 0 0 0-2.7.7l-.2.4a2 2 0 0 0 .7 2.7l.2.1a2 2 0 0 1 1 1.7v.5a2 2 0 0 1-1 1.7'
+            'l-.2.1a2 2 0 0 0-.7 2.7l.2.4a2 2 0 0 0 2.7.7l.2-.1a2 2 0 0 1 2 0l.4.3a2 2 0 0 1 1'
+            ' 1.7v.2a2 2 0 0 0 2 2h.4a2 2 0 0 0 2-2v-.2a2 2 0 0 1 1-1.7l.4-.3a2 2 0 0 1 2 0'
+            'l.2.1a2 2 0 0 0 2.7-.7l.2-.4a2 2 0 0 0-.7-2.7l-.2-.1a2 2 0 0 1-1-1.7v-.5a2 2 0 0 1'
+            ' 1-1.7l.2-.1a2 2 0 0 0 .7-2.7l-.2-.4a2 2 0 0 0-2.7-.7l-.2.1a2 2 0 0 1-2 0l-.4-.3'
+            'a2 2 0 0 1-1-1.7V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+    "book": '<path d="M5 19.5v-14A2.5 2.5 0 0 1 7.5 3H19v15H7.5A2.5 2.5 0 0 0 5 20.5'
+            ' 2.5 2.5 0 0 0 7.5 23"/><path d="M5 19.5A2.5 2.5 0 0 1 7.5 17H19"/>',
+    "chev-right": '<path d="m9.5 17 5-5-5-5"/>',
+    "chev-down": '<path d="m7 9.5 5 5 5-5"/>',
+    "chev-updown": '<path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/>',
+    "file": '<path d="M14.5 2.5H6.5a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V7.5z"/>'
+            '<path d="M14 2.5v5h5.5"/>',
+    "image": '<rect x="3.5" y="3.5" width="17" height="17" rx="2.5"/>'
+             '<circle cx="9" cy="9" r="2"/><path d="m20.5 15-3.5-3.5L6.5 20.5"/>',
+    "share": '<path d="M12 3v12"/><path d="m7 8 5-5 5 5"/>'
+             '<path d="M20.5 14.5v4a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-4"/>',
+    "list": '<path d="M9 6h11M9 12h11M9 18h11"/><path d="M4 6h.01M4 12h.01M4 18h.01"/>',
+    "enter": '<path d="M20 5v6a4 4 0 0 1-4 4H5"/><path d="m9.5 10.5-4.5 4.5 4.5 4.5"/>',
+    "mic": '<rect x="9" y="2.5" width="6" height="12" rx="3"/>'
+           '<path d="M18.5 11a6.5 6.5 0 0 1-13 0"/><path d="M12 17.5v4"/>',
+    "stop": '<rect x="6" y="6" width="12" height="12" rx="2.5" fill="C"/>',
+    "arrow-down": '<path d="M12 5v14"/><path d="m18 13-6 6-6-6"/>',
+    "copy": '<rect x="8.5" y="8.5" width="12" height="12" rx="2"/>'
+            '<path d="M15.5 8.5V5.5a2 2 0 0 0-2-2h-8a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3"/>',
+    "check": '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+    "x": '<path d="M6 6l12 12M18 6 6 18"/>',
+    "terminal": '<path d="m5 7.5 4.5 4.5L5 16.5"/><path d="M12 17h7"/>',
+    "pencil": '<path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4z"/>',
+    "trash": '<path d="M4 7h16"/><path d="M10 11v6M14 11v6"/>'
+             '<path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12"/><path d="M9 7V4h6v3"/>',
+    "info": '<circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/>',
+    "keyboard": '<rect x="2.5" y="6" width="19" height="12" rx="2"/>'
+                '<path d="M7 10h.01M11 10h.01M15 10h.01M7 14h10"/>',
+    "refresh": '<path d="M20 11a8 8 0 0 0-14.5-4.5L4 8"/><path d="M4 4v4h4"/>'
+               '<path d="M4 13a8 8 0 0 0 14.5 4.5L20 16"/><path d="M20 20v-4h-4"/>',
+    "attach": '<path d="m20.5 11.5-8.6 8.6a5 5 0 0 1-7-7l8.6-8.6a3.3 3.3 0 0 1 4.7 4.7'
+              'l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9"/>',
+    "sparkle": '<path d="M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8'
+               'M5.6 18.4l2.8-2.8M15.6 8.4l2.8-2.8"/>',
+}
+
+_TEXTURES = {}
+
+
+def icon(name, size=18, color=FG, stroke=1.7):
+    key = (name, size, color, stroke)
+    tex = _TEXTURES.get(key)
+    if tex is None:
+        body = ICONS[name].replace('fill="C"', f'fill="{color}"')
+        px = size * 3
+        svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{px}" height="{px}" '
+               f'viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="{stroke}" '
+               f'stroke-linecap="round" stroke-linejoin="round">{body}</svg>')
+        tex = Gdk.Texture.new_from_bytes(GLib.Bytes.new(svg.encode()))
+        _TEXTURES[key] = tex
+    img = Gtk.Image.new_from_paintable(tex)
+    img.set_pixel_size(size)
+    return img
+
+
+def icon_button(name, tooltip=None, size=18, color=FG, css="ib"):
+    b = Gtk.Button()
+    b.set_child(icon(name, size, color))
+    b.add_css_class(css)
+    if tooltip:
+        b.set_tooltip_text(tooltip)
+    b.set_valign(Gtk.Align.CENTER)
+    return b
+
+
+def label(text="", css=(), xalign=0, ellipsize=None, **kw):
+    lbl = Gtk.Label(label=text, xalign=xalign, **kw)
+    for c in ([css] if isinstance(css, str) else css):
+        lbl.add_css_class(c)
+    if ellipsize:
+        lbl.set_ellipsize(ellipsize)
+    return lbl
+
+
+def separator():
+    s = Gtk.Box()
+    s.add_css_class("sep")
+    return s
+
+
+def clear(box):
+    child = box.get_first_child()
+    while child:
+        nxt = child.get_next_sibling()
+        box.remove(child)
+        child = nxt
+
+
+def menu_popover(items, parent=None):
+    """items: list of (icon|None, text, callback), or None for a separator."""
+    pop = Gtk.Popover(has_arrow=False)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+    for it in items:
+        if it is None:
+            sep = separator()
+            sep.set_margin_top(4)
+            sep.set_margin_bottom(4)
+            box.append(sep)
+            continue
+        ic, text, cb = it
+        b = Gtk.Button()
+        b.add_css_class("menuitem")
+        row = Gtk.Box(spacing=10)
+        if ic:
+            row.append(icon(ic, 16, FG_DIM if ic != "trash" else RED))
+        lbl = label(text)
+        if ic == "trash":
+            lbl.set_markup(f'<span foreground="{RED}">{esc(text)}</span>')
+        row.append(lbl)
+        b.set_child(row)
+
+        def clicked(_b, cb=cb):
+            pop.popdown()
+            GLib.idle_add(lambda: cb() and False)
+        b.connect("clicked", clicked)
+        box.append(b)
+    pop.set_child(box)
+    if parent:
+        pop.set_parent(parent)
+    return pop
 
 
 # --------------------------------------------------------------------------
-# Utilitaires
+# Utilities
 # --------------------------------------------------------------------------
 
 def find_claude():
@@ -79,48 +369,79 @@ def find_claude():
     if path:
         return path
     home = os.path.expanduser("~")
-    for cand in (
-        ".local/bin/claude",
-        ".claude/local/claude",
-        ".npm-global/bin/claude",
-        ".volta/bin/claude",
-        "bin/claude",
-    ):
-        full = os.path.join(home, cand)
+    for cand in (".local/bin/claude", ".claude/local/claude", ".npm-global/bin/claude",
+                 ".volta/bin/claude", "bin/claude", "/usr/local/bin/claude", "/usr/bin/claude"):
+        full = cand if cand.startswith("/") else os.path.join(home, cand)
         if os.access(full, os.X_OK):
             return full
-    for cand in ("/usr/local/bin/claude", "/usr/bin/claude"):
-        if os.access(cand, os.X_OK):
-            return cand
     return None
 
 
 def esc(text):
-    return GLib.markup_escape_text(text, -1)
+    return GLib.markup_escape_text(text or "", -1)
+
+
+def short_path(p):
+    home = os.path.expanduser("~")
+    return "~" + p[len(home):] if p and p.startswith(home) else (p or "")
+
+
+def pretty_model(m):
+    if not m:
+        return ""
+    mt = re.match(r"(?:claude-)?(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2}))?(?:-|$|\[)", m)
+    if mt:
+        name = mt.group(1).capitalize() + " " + mt.group(2)
+        return name + ("." + mt.group(3) if mt.group(3) else "")
+    return m.capitalize() if m in ("opus", "sonnet", "haiku") else m
+
+
+def git_repo_name(path):
+    try:
+        out = subprocess.run(["git", "-C", path, "config", "--get", "remote.origin.url"],
+                             capture_output=True, text=True, timeout=3).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not out:
+        try:
+            top = subprocess.run(["git", "-C", path, "rev-parse", "--show-toplevel"],
+                                 capture_output=True, text=True, timeout=3).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return os.path.basename(top) if top else None
+    m = re.search(r"[:/]([^/:]+/[^/]+?)(?:\.git)?/?$", out)
+    return m.group(1) if m else out
+
+
+def open_path(path):
+    try:
+        Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(path).get_uri(), None)
+    except GLib.Error:
+        pass
 
 
 _INLINE_RE = re.compile(
-    r"(`[^`\n]+`)"                      # code inline
-    r"|(\*\*[^*\n]+\*\*)"               # gras
-    r"|(\[[^\]\n]+\]\([^)\s]+\))"       # lien
-    r"|((?<![\w*])\*[^*\n]+\*(?!\w))"   # italique *x*
-    r"|((?<!\w)_[^_\n]+_(?!\w))"        # italique _x_
+    r"(`[^`\n]+`)"
+    r"|(\*\*[^*\n]+\*\*)"
+    r"|(\[[^\]\n]+\]\([^)\s]+\))"
+    r"|((?<![\w*])\*[^*\n]+\*(?!\w))"
+    r"|((?<!\w)_[^_\n]+_(?!\w))"
 )
 
 
 def inline_md(text):
-    """Convertit le markdown inline en balisage Pango."""
     out, pos = [], 0
     for m in _INLINE_RE.finditer(text):
         out.append(esc(text[pos:m.start()]))
         tok = m.group(0)
         if m.group(1):
-            out.append(f"<tt>{esc(tok[1:-1])}</tt>")
+            out.append('<span font_family="monospace" size="92%" background="#2c2c2c"'
+                       f' foreground="#e6e6e6"> {esc(tok[1:-1])} </span>')
         elif m.group(2):
             out.append(f"<b>{inline_md(tok[2:-2])}</b>")
         elif m.group(3):
-            label, url = re.match(r"\[([^\]]+)\]\(([^)]+)\)", tok).groups()
-            out.append(f'<a href="{esc(url)}">{esc(label)}</a>')
+            lbl, url = re.match(r"\[([^\]]+)\]\(([^)]+)\)", tok).groups()
+            out.append(f'<a href="{esc(url)}">{esc(lbl)}</a>')
         else:
             out.append(f"<i>{esc(tok[1:-1])}</i>")
         pos = m.end()
@@ -129,7 +450,6 @@ def inline_md(text):
 
 
 def md_to_segments(md):
-    """Découpe le markdown en segments ('text', pango) et ('code', lang, src)."""
     segments, buf = [], []
     lines = md.split("\n")
     i = 0
@@ -156,18 +476,24 @@ def md_to_segments(md):
         h = re.match(r"^(#{1,6})\s+(.*)$", line)
         if h:
             size = {1: "x-large", 2: "large", 3: "large"}.get(len(h.group(1)), "medium")
-            buf.append(f'<span size="{size}" weight="bold">{inline_md(h.group(2))}</span>')
+            buf.append(f'<span size="{size}" weight="600">{inline_md(h.group(2))}</span>')
         elif re.match(r"^\s*[-*+]\s+", line):
             indent = len(line) - len(line.lstrip())
-            item = re.sub(r"^\s*[-*+]\s+", "", line)
-            buf.append(" " * indent + "  •  " + inline_md(item))
+            buf.append(" " * indent + "  •  " + inline_md(re.sub(r"^\s*[-*+]\s+", "", line)))
         elif re.match(r"^\s*\d+[.)]\s+", line):
             m = re.match(r"^(\s*)(\d+[.)])\s+(.*)$", line)
-            buf.append(m.group(1) + "  " + m.group(2) + " " + inline_md(m.group(3)))
+            buf.append(m.group(1) + "  " + m.group(2) + "  " + inline_md(m.group(3)))
         elif re.match(r"^\s*>\s?", line):
-            buf.append("<i>│ " + inline_md(re.sub(r"^\s*>\s?", "", line)) + "</i>")
+            buf.append(f'<span foreground="{FG_DIM}">┃ '
+                       + inline_md(re.sub(r"^\s*>\s?", "", line)) + "</span>")
         elif re.match(r"^\s*([-*_])\s*\1\s*\1[\s\1]*$", line):
-            buf.append("─" * 30)
+            buf.append(f'<span foreground="#444">{"─" * 40}</span>')
+        elif line.strip().startswith("|") and line.strip().endswith("|"):
+            if re.match(r"^\s*\|[\s:|-]+\|\s*$", line):
+                i += 1
+                continue
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            buf.append(f'<span foreground="#555"> │ </span>'.join(inline_md(c) for c in cells))
         else:
             buf.append(inline_md(line))
         i += 1
@@ -175,21 +501,89 @@ def md_to_segments(md):
     return [s for s in segments if not (s[0] == "text" and not s[1].strip())]
 
 
-def summarize_tool(name, inp):
-    if not isinstance(inp, dict):
-        return ""
-    for key in ("command", "file_path", "path", "pattern", "url", "query",
-                "description", "prompt", "skill"):
-        if key in inp and isinstance(inp[key], str):
-            val = inp[key].strip().splitlines()[0] if inp[key].strip() else ""
-            return val[:160] + ("…" if len(val) > 160 else "")
-    if name == "TodoWrite" and isinstance(inp.get("todos"), list):
-        return f"{len(inp['todos'])} tâches"
-    return ""
+def tool_item(name, inp):
+    """Compact summary of a tool call, saved in the history."""
+    inp = inp if isinstance(inp, dict) else {}
+    item = {"name": name or "tool"}
+    if name == "Bash":
+        item["detail"] = "$ " + (inp.get("command") or "").strip()
+    elif inp.get("file_path") or inp.get("notebook_path"):
+        item["file"] = inp.get("file_path") or inp.get("notebook_path")
+        item["detail"] = f"{name}  {item['file']}"
+        if name == "Write":
+            item["plus"] = len((inp.get("content") or "").splitlines())
+        elif name == "Edit":
+            item["plus"] = len((inp.get("new_string") or "").splitlines())
+            item["minus"] = len((inp.get("old_string") or "").splitlines())
+        elif name == "MultiEdit":
+            edits = inp.get("edits") or []
+            item["plus"] = sum(len((e.get("new_string") or "").splitlines()) for e in edits)
+            item["minus"] = sum(len((e.get("old_string") or "").splitlines()) for e in edits)
+    else:
+        for key in ("pattern", "url", "query", "description", "prompt", "skill", "path"):
+            if isinstance(inp.get(key), str) and inp[key].strip():
+                item["detail"] = f"{name}  {inp[key].strip().splitlines()[0]}"
+                break
+        else:
+            item["detail"] = name
+    item["detail"] = item["detail"][:400]
+    return item
+
+
+def plural(n, one, many):
+    return one if n == 1 else many.replace("N", str(n))
+
+
+def group_summary(items):
+    """'Ran 5 commands, created claude_gui.py +903' as Pango markup."""
+    hi = lambda s: f'<span foreground="{FG}">{esc(s)}</span>'  # noqa: E731
+    by = {}
+    for it in items:
+        by.setdefault(it["name"], []).append(it)
+    parts = []
+    for name, its in by.items():
+        n = len(its)
+        files = [os.path.basename(i.get("file", "")) for i in its if i.get("file")]
+        if name == "Bash":
+            parts.append(plural(n, "ran 1 command", "ran N commands"))
+        elif name == "Read":
+            parts.append("read " + hi(files[0]) if n == 1 and files else f"read {n} files")
+        elif name == "Write":
+            if n == 1 and files:
+                plus = its[0].get("plus", 0)
+                parts.append("created " + hi(files[0]) +
+                             (f' <span foreground="{GREEN}">+{plus}</span>' if plus else ""))
+            else:
+                parts.append(f"created {n} files")
+        elif name in ("Edit", "MultiEdit", "NotebookEdit"):
+            if n == 1 and files:
+                p, m = its[0].get("plus", 0), its[0].get("minus", 0)
+                diff = ""
+                if p:
+                    diff += f' <span foreground="{GREEN}">+{p}</span>'
+                if m:
+                    diff += f' <span foreground="{RED}">−{m}</span>'
+                parts.append("edited " + hi(files[0]) + diff)
+            else:
+                parts.append(f"edited {n} files")
+        elif name in ("Grep", "Glob"):
+            parts.append(plural(n, "ran 1 search", "ran N searches"))
+        elif name in ("WebFetch", "WebSearch"):
+            parts.append(plural(n, "browsed the web", "browsed the web N times"))
+        elif name == "TodoWrite":
+            parts.append("updated the task list")
+        elif name in ("Task", "Agent"):
+            parts.append(plural(n, "started 1 agent", "started N agents"))
+        elif name == "Skill":
+            parts.append("used a skill")
+        else:
+            parts.append(f"used {esc(name)}" + (f" ×{n}" if n > 1 else ""))
+    text = ", ".join(parts)
+    return text[:1].upper() + text[1:] if text else "Tools"
 
 
 # --------------------------------------------------------------------------
-# Stockage des conversations
+# Storage
 # --------------------------------------------------------------------------
 
 class SessionStore:
@@ -200,6 +594,18 @@ class SessionStore:
                 self.items = json.load(f)
         except (OSError, ValueError):
             self.items = []
+        for c in self.items:  # migrate the old format
+            c.setdefault("mode", "code")
+            c.setdefault("results", [])
+            c.setdefault("add_dirs", [])
+            hist = []
+            for h in c.get("history", []):
+                if h.get("kind") == "tool":
+                    hist.append({"kind": "tools", "items": [
+                        {"name": h.get("name", "tool"), "detail": h.get("summary", "")}]})
+                else:
+                    hist.append(h)
+            c["history"] = hist
 
     def save(self):
         os.makedirs(CONFIG_DIR, exist_ok=True)
@@ -212,10 +618,7 @@ class SessionStore:
         return next((s for s in self.items if s["id"] == local_id), None)
 
     def upsert(self, conv):
-        existing = self.get(conv["id"])
-        if existing:
-            existing.update(conv)
-        else:
+        if not self.get(conv["id"]):
             self.items.insert(0, conv)
         self.items.sort(key=lambda s: s.get("updated", 0), reverse=True)
         self.save()
@@ -226,22 +629,21 @@ class SessionStore:
 
 
 # --------------------------------------------------------------------------
-# Widgets du fil de discussion
+# Thread widgets
 # --------------------------------------------------------------------------
 
 class MarkdownView(Gtk.Box):
-    """Affiche du markdown (texte + blocs de code) ; peut être mis à jour en continu."""
-
     def __init__(self):
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.add_css_class("assistant")
         self.text = ""
         self._pending = False
 
-    def append(self, chunk):
+    def add_text(self, chunk):
         self.text += chunk
         if not self._pending:
             self._pending = True
-            GLib.timeout_add(60, self._flush)
+            GLib.timeout_add(50, self._flush)
 
     def set_text(self, text):
         self.text = text
@@ -253,11 +655,7 @@ class MarkdownView(Gtk.Box):
         return False
 
     def _render(self):
-        child = self.get_first_child()
-        while child:
-            nxt = child.get_next_sibling()
-            self.remove(child)
-            child = nxt
+        clear(self)
         for seg in md_to_segments(self.text):
             if seg[0] == "text":
                 lbl = Gtk.Label(xalign=0, wrap=True, selectable=True)
@@ -266,133 +664,292 @@ class MarkdownView(Gtk.Box):
                     lbl.set_markup(seg[1])
                 except GLib.Error:
                     lbl.set_text(seg[1])
-                self.append_widget(lbl)
+                lbl.connect("activate-link", lambda _l, uri: (open_uri(uri), True)[1])
+                self.append(lbl)
             else:
-                self.append_widget(self._code_block(seg[1], seg[2]))
-
-    def append_widget(self, w):
-        Gtk.Box.append(self, w)
+                self.append(self._code_block(seg[1], seg[2]))
 
     def _code_block(self, lang, src):
-        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         frame.add_css_class("codeblock")
         head = Gtk.Box(spacing=6)
-        lang_lbl = Gtk.Label(label=lang or "code", xalign=0, hexpand=True)
-        lang_lbl.add_css_class("dim-label")
-        lang_lbl.add_css_class("caption")
-        copy_btn = Gtk.Button(icon_name="edit-copy-symbolic", tooltip_text="Copier")
-        copy_btn.add_css_class("flat")
-        copy_btn.connect("clicked", lambda *_: Gdk.Display.get_default()
-                         .get_clipboard().set(src))
-        head.append(lang_lbl)
+        head.add_css_class("codehead")
+        head.append(label(lang or "code", ("dim", "small"), hexpand=True))
+        copy_btn = icon_button("copy", "Copy", 15, FG_DIM)
+
+        def do_copy(btn):
+            Gdk.Display.get_default().get_clipboard().set(src)
+            btn.set_child(icon("check", 15, GREEN))
+            GLib.timeout_add(1200, lambda: btn.set_child(icon("copy", 15, FG_DIM)) and False)
+        copy_btn.connect("clicked", do_copy)
         head.append(copy_btn)
         code = Gtk.Label(label=src, xalign=0, selectable=True, wrap=True)
         code.set_wrap_mode(Pango.WrapMode.CHAR)
+        code.add_css_class("code")
         frame.append(head)
         frame.append(code)
         return frame
 
 
-class ChatPage(Gtk.Box):
-    """Une conversation : le fil + l'exécution du processus claude."""
+def open_uri(uri):
+    try:
+        Gio.AppInfo.launch_default_for_uri(uri, None)
+    except GLib.Error:
+        pass
 
+
+class ToolGroup(Gtk.Box):
+    """Collapsible line: 'Ran 3 commands, read x.py ›'."""
+
+    def __init__(self, record, running=False):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.record = record          # {"kind":"tools","items":[...]}
+        self.running = {}
+        btn = Gtk.Button()
+        btn.add_css_class("toolhead")
+        btn.set_halign(Gtk.Align.START)
+        row = Gtk.Box(spacing=6)
+        self.sum = label("", "toolsum", wrap=True)
+        self.sum.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.chev = icon("chev-right", 15, FG_DIM)
+        self.spinner = Gtk.Spinner(spinning=running, visible=running)
+        row.append(self.sum)
+        row.append(self.chev)
+        row.append(self.spinner)
+        btn.set_child(row)
+        btn.connect("clicked", lambda *_: self.set_expanded(not self.rev.get_reveal_child()))
+        self.append(btn)
+        self.rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN)
+        self.details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.details.add_css_class("tooldetail")
+        self.rev.set_child(self.details)
+        self.append(self.rev)
+        self.detail_rows = {}
+        for it in record["items"]:
+            self._add_detail(it, None)
+        self._update()
+
+    def set_expanded(self, on):
+        self.rev.set_reveal_child(on)
+        parent = self.chev.get_parent()
+        new = icon("chev-down" if on else "chev-right", 15, FG_DIM)
+        parent.insert_child_after(new, self.chev)
+        parent.remove(self.chev)
+        self.chev = new
+
+    def _add_detail(self, item, tool_id):
+        lbl = label(item.get("detail") or item["name"], wrap=True, selectable=True)
+        lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        if item.get("error"):
+            lbl.add_css_class("errortext")
+        self.details.append(lbl)
+        if tool_id:
+            self.detail_rows[tool_id] = (lbl, item)
+
+    def add(self, item, tool_id):
+        self.record["items"].append(item)
+        self._add_detail(item, tool_id)
+        self.running[tool_id] = True
+        self.spinner.set_visible(True)
+        self.spinner.set_spinning(True)
+        self._update()
+
+    def finish(self, tool_id, is_error):
+        self.running.pop(tool_id, None)
+        if tool_id in self.detail_rows and is_error:
+            lbl, item = self.detail_rows[tool_id]
+            item["error"] = True
+            lbl.add_css_class("errortext")
+        if not self.running:
+            self.spinner.set_spinning(False)
+            self.spinner.set_visible(False)
+
+    def finish_all(self):
+        for tid in list(self.running):
+            self.finish(tid, False)
+
+    def _update(self):
+        self.sum.set_markup(f'<span foreground="{FG_DIM}">'
+                            f"{group_summary(self.record['items'])}</span>")
+
+
+class ContextRing(Gtk.DrawingArea):
+    def __init__(self, size=16):
+        super().__init__()
+        self.frac = 0.0
+        self.set_content_width(size)
+        self.set_content_height(size)
+        self.set_draw_func(self._draw)
+
+    def set_fraction(self, f):
+        self.frac = max(0.0, min(1.0, f or 0))
+        self.queue_draw()
+
+    def _draw(self, _a, cr, w, h):
+        import math
+        r = min(w, h) / 2 - 1.5
+        cr.set_line_width(2)
+        cr.set_source_rgb(0.30, 0.30, 0.30)
+        cr.arc(w / 2, h / 2, r, 0, 2 * math.pi)
+        cr.stroke()
+        if self.frac > 0:
+            cr.set_source_rgb(0.61, 0.61, 0.61)
+            cr.arc(w / 2, h / 2, r, -math.pi / 2, -math.pi / 2 + 2 * math.pi * self.frac)
+            cr.stroke()
+
+
+class PillBar(Gtk.DrawingArea):
+    def __init__(self):
+        super().__init__()
+        self.frac = 0.0
+        self.set_content_width(48)
+        self.set_content_height(14)
+        self.set_valign(Gtk.Align.CENTER)
+        self.set_draw_func(self._draw)
+
+    def set_fraction(self, f):
+        self.frac = max(0.0, min(1.0, f or 0))
+        self.queue_draw()
+
+    @staticmethod
+    def _rounded(cr, x, y, w, h):
+        import math
+        r = h / 2
+        cr.new_sub_path()
+        cr.arc(x + w - r, y + r, r, -math.pi / 2, math.pi / 2)
+        cr.arc(x + r, y + r, r, math.pi / 2, 3 * math.pi / 2)
+        cr.close_path()
+
+    def _draw(self, _a, cr, w, h):
+        cr.set_source_rgb(0.28, 0.28, 0.28)
+        self._rounded(cr, 0, 0, w, h)
+        cr.fill()
+        fw = max(h - 4, (w - 4) * self.frac)
+        cr.set_source_rgb(0x25 / 255, 0x7d / 255, 0xe0 / 255)
+        self._rounded(cr, 2, 2, fw, h - 4)
+        cr.fill()
+
+
+# --------------------------------------------------------------------------
+# One conversation
+# --------------------------------------------------------------------------
+
+class ChatPage(Gtk.Overlay):
     def __init__(self, window, conv):
-        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        super().__init__()
         self.win = window
-        self.conv = conv            # dict sauvegardé dans SessionStore
+        self.conv = conv
         self.proc = None
         self.current_md = None
-        self.tool_rows = {}
+        self.current_group = None
+        self.groups = []
+        self.tool_owner = {}
         self.busy = False
+        self.stick = True
+        self._turn_text = ""
 
-        self.scroller = Gtk.ScrolledWindow(vexpand=True)
+        self.scroller = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
         self.scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        clamp = Adw.Clamp(maximum_size=900, tightening_threshold=700)
-        self.thread = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14,
-                              margin_top=18, margin_bottom=18,
-                              margin_start=14, margin_end=14)
+        clamp = Adw.Clamp(maximum_size=720, tightening_threshold=600)
+        self.thread = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22,
+                              margin_top=40, margin_bottom=40, margin_start=24, margin_end=24)
         clamp.set_child(self.thread)
         self.scroller.set_child(clamp)
-        self.append(self.scroller)
+        self.set_child(self.scroller)
 
-        self.status = Adw.StatusPage(
-            icon_name="user-available-symbolic",
-            title="Que veux-tu faire ?",
-            description="Claude travaille dans le dossier choisi en haut.\n"
-                        "Entrée pour envoyer, Maj+Entrée pour aller à la ligne.",
-        )
-        self.status.set_vexpand(True)
-        self.thread.append(self.status)
+        adj = self.scroller.get_vadjustment()
+        adj.connect("value-changed", self._on_scrolled)
+        adj.connect("changed", self._on_content_changed)
 
-        for msg in conv.get("history", []):
-            self._replay(msg)
+        self.down_btn = icon_button("arrow-down", "Jump to bottom", 16, FG, "scrolldown")
+        self.down_btn.set_halign(Gtk.Align.CENTER)
+        self.down_btn.set_valign(Gtk.Align.END)
+        self.down_btn.set_margin_bottom(14)
+        self.down_btn.set_visible(False)
+        self.down_btn.connect("clicked", lambda *_: self.scroll_bottom(force=True))
+        self.add_overlay(self.down_btn)
 
-    # ---- affichage -----------------------------------------------------
+        self.welcome = None
+        if conv.get("history"):
+            for msg in conv["history"]:
+                self._replay(msg)
+        else:
+            self._show_welcome()
 
-    def _hide_status(self):
-        if self.status.get_parent():
-            self.thread.remove(self.status)
+    # ---- scrolling -----------------------------------------------------
 
-    def _scroll_bottom(self):
-        def do():
-            adj = self.scroller.get_vadjustment()
+    def _on_scrolled(self, adj):
+        at_bottom = adj.get_value() >= adj.get_upper() - adj.get_page_size() - 40
+        self.stick = at_bottom
+        self.down_btn.set_visible(not at_bottom)
+
+    def _on_content_changed(self, adj):
+        if self.stick:
             adj.set_value(adj.get_upper() - adj.get_page_size())
-            return False
-        GLib.timeout_add(30, do)
+        else:
+            self.down_btn.set_visible(adj.get_upper() > adj.get_page_size() + 40)
+
+    def scroll_bottom(self, force=False):
+        if force:
+            self.stick = True
+        adj = self.scroller.get_vadjustment()
+        if self.stick:
+            adj.set_value(adj.get_upper() - adj.get_page_size())
+
+    # ---- display -------------------------------------------------------
+
+    def _show_welcome(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, vexpand=True,
+                      valign=Gtk.Align.CENTER, margin_top=120)
+        code = self.conv.get("mode", "code") == "code"
+        box.append(label("What are we building?" if code else "How can I help?",
+                         "welcome", xalign=0.5))
+        sub = (f"Claude works in {short_path(self.conv.get('cwd', ''))}"
+               if code else "Plain chat, no access to your files")
+        box.append(label(sub, ("dim", "title15"), xalign=0.5))
+        self.welcome = box
+        self.thread.append(box)
+
+    def _hide_welcome(self):
+        if self.welcome is not None:
+            self.thread.remove(self.welcome)
+            self.welcome = None
 
     def add_user(self, text):
-        self._hide_status()
-        row = Gtk.Box(halign=Gtk.Align.END)
+        self._hide_welcome()
+        row = Gtk.Box(halign=Gtk.Align.END, margin_start=80)
         lbl = Gtk.Label(label=text, wrap=True, selectable=True, xalign=0)
         lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        lbl.set_max_width_chars(70)
-        lbl.add_css_class("bubble-user")
+        lbl.add_css_class("userbubble")
         row.append(lbl)
         self.thread.append(row)
-        self._scroll_bottom()
+        self.current_md = None
+        self.current_group = None
 
     def new_assistant_block(self):
-        self._hide_status()
+        self._hide_welcome()
         md = MarkdownView()
-        md.add_css_class("bubble-assistant")
         self.thread.append(md)
         self.current_md = md
+        self.current_group = None
         return md
 
-    def add_tool(self, tool_id, name, summary):
-        self._hide_status()
-        row = Gtk.Box(spacing=8)
-        row.add_css_class("tool-row")
-        spinner = Gtk.Spinner(spinning=True)
-        icon = Gtk.Image(icon_name="emblem-system-symbolic", visible=False)
-        lbl = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
-        lbl.set_markup(f"<b>{esc(name)}</b>  {esc(summary)}")
-        lbl.set_tooltip_text(summary or name)
-        row.append(spinner)
-        row.append(icon)
-        row.append(lbl)
-        self.thread.append(row)
-        if tool_id:
-            self.tool_rows[tool_id] = (spinner, icon)
+    def new_group(self, record, running):
+        self._hide_welcome()
+        g = ToolGroup(record, running)
+        self.thread.append(g)
+        self.groups.append(g)
+        self.current_group = g
         self.current_md = None
-        self._scroll_bottom()
-
-    def finish_tool(self, tool_id, is_error):
-        if tool_id not in self.tool_rows:
-            return
-        spinner, icon = self.tool_rows.pop(tool_id)
-        spinner.set_spinning(False)
-        spinner.set_visible(False)
-        icon.set_from_icon_name("dialog-error-symbolic" if is_error
-                                else "object-select-symbolic")
-        icon.set_visible(True)
+        return g
 
     def add_info(self, text, error=False):
-        lbl = Gtk.Label(label=text, xalign=0, wrap=True, selectable=True)
-        lbl.add_css_class("result-line")
-        lbl.add_css_class("error-text" if error else "dim-label")
+        self._hide_welcome()
+        lbl = label(text, "errortext" if error else ("dim", "small"), wrap=True, selectable=True)
+        lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self.thread.append(lbl)
-        self._scroll_bottom()
+        self.current_md = None
+        self.current_group = None
 
     def _replay(self, msg):
         kind = msg.get("kind")
@@ -400,66 +957,78 @@ class ChatPage(Gtk.Box):
             self.add_user(msg["text"])
         elif kind == "assistant":
             self.new_assistant_block().set_text(msg["text"])
-        elif kind == "tool":
-            self.add_tool(None, msg["name"], msg.get("summary", ""))
-            # ligne terminée : on remplace le spinner par une icône
-            row = self.thread.get_last_child()
-            spinner = row.get_first_child()
-            spinner.set_spinning(False)
-            spinner.set_visible(False)
-            spinner.get_next_sibling().set_icon_name("object-select-symbolic")
-            spinner.get_next_sibling().set_visible(True)
+        elif kind == "tools":
+            self.new_group(msg, False)
         elif kind == "info":
             self.add_info(msg["text"], msg.get("error", False))
         self.current_md = None
+        self.current_group = None
+
+    def set_all_expanded(self, on):
+        for g in self.groups:
+            g.set_expanded(on)
 
     def _record(self, entry):
         self.conv.setdefault("history", []).append(entry)
+        return entry
 
-    # ---- exécution -----------------------------------------------------
+    # ---- running -------------------------------------------------------
 
     def send(self, prompt):
         claude = find_claude()
         if not claude:
-            self.add_info("Commande « claude » introuvable. Installe Claude Code "
-                          "(curl -fsSL https://claude.ai/install.sh | bash).", True)
+            self.add_info("The \"claude\" command was not found. Install Claude Code: "
+                          "curl -fsSL https://claude.ai/install.sh | bash", True)
             return
-        cwd = self.conv.get("cwd") or os.path.expanduser("~")
+        chat = self.conv.get("mode") == "chat"
+        if chat:
+            os.makedirs(CHAT_DIR, exist_ok=True)
+            cwd = CHAT_DIR
+        else:
+            cwd = self.conv.get("cwd") or os.path.expanduser("~")
         if not os.path.isdir(cwd):
-            self.add_info(f"Dossier introuvable : {cwd}", True)
+            self.add_info(f"Folder not found: {cwd}", True)
             return
 
         self.add_user(prompt)
         self._record({"kind": "user", "text": prompt})
-        if not self.conv.get("title") or self.conv["title"] == "Nouvelle conversation":
-            self.conv["title"] = prompt.strip().splitlines()[0][:60]
+        if self.conv.get("title") in (None, "", "New conversation", "Nouvelle conversation"):
+            self.conv["title"] = prompt.strip().splitlines()[0][:70]
         self.conv["updated"] = time.time()
         self.win.store.upsert(self.conv)
         self.win.refresh_sidebar()
 
-        args = [claude, "-p", prompt, "--output-format", "stream-json",
-                "--verbose", "--include-partial-messages"]
-        mode = self.conv.get("permission_mode", "default")
-        if mode and mode != "default":
-            args += ["--permission-mode", mode]
+        args = [claude, "-p", "--output-format", "stream-json", "--verbose",
+                "--include-partial-messages"]
+        if chat:
+            args += ["--tools", ""]
+        else:
+            mode = self.conv.get("permission_mode", "auto")
+            if mode and mode != "default":
+                args += ["--permission-mode", mode]
+            for d in self.conv.get("add_dirs", []):
+                args += ["--add-dir", d]
         if self.conv.get("model"):
             args += ["--model", self.conv["model"]]
+        if self.conv.get("effort"):
+            args += ["--effort", self.conv["effort"]]
         if self.conv.get("session_id"):
             args += ["--resume", self.conv["session_id"]]
 
-        self.set_busy(True)
         self.current_md = None
+        self.current_group = None
         self._turn_text = ""
+        self.scroll_bottom(force=True)
         try:
             self.proc = subprocess.Popen(
-                args, cwd=cwd, stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, bufsize=1, start_new_session=True,
-            )
+                args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, bufsize=1, start_new_session=True)
+            self.proc.stdin.write(prompt)
+            self.proc.stdin.close()
         except OSError as e:
             self.add_info(f"Impossible de lancer claude : {e}", True)
-            self.set_busy(False)
             return
+        self.set_busy(True)
         threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
 
     def _reader(self, proc):
@@ -483,78 +1052,108 @@ class ChatPage(Gtk.Box):
 
     def _on_event(self, ev):
         t = ev.get("type")
-        sub = ev.get("parent_tool_use_id")  # événements des sous-agents
-        if ev.get("session_id") and t == "system" and ev.get("subtype") == "init":
-            self.conv["session_id"] = ev["session_id"]
+        sub = ev.get("parent_tool_use_id")
+        changed = False
 
-        if t == "stream_event" and not sub:
+        if t == "system" and ev.get("subtype") == "init":
+            self.conv["session_id"] = ev.get("session_id") or self.conv.get("session_id")
+            if ev.get("model"):
+                self.conv["model_seen"] = ev["model"]
+                self.win.settings["last_model"] = ev["model"]
+            self.conv["connectors"] = [
+                {"name": s.get("name"), "status": s.get("status")}
+                for s in ev.get("mcp_servers") or []]
+            changed = True
+
+        elif t == "autocompact_state":
+            win = (ev.get("value") or {}).get("effective_window")
+            if win:
+                self.conv.setdefault("context", {})["window"] = win
+                changed = True
+
+        elif t == "stream_event" and not sub:
             e = ev.get("event", {})
-            if e.get("type") == "content_block_start":
+            et = e.get("type")
+            if et == "message_start":
+                u = (e.get("message") or {}).get("usage") or {}
+                used = (u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
+                        + u.get("cache_read_input_tokens", 0))
+                if used:
+                    self.conv.setdefault("context", {})["used"] = used
+                    changed = True
+            elif et == "content_block_start":
                 if e.get("content_block", {}).get("type") == "text":
                     self._commit_text()
                     self.new_assistant_block()
-            elif e.get("type") == "content_block_delta":
+            elif et == "content_block_delta":
                 d = e.get("delta", {})
                 if d.get("type") == "text_delta":
                     if self.current_md is None:
+                        self._commit_text()
                         self.new_assistant_block()
-                    self.current_md.append(d.get("text", ""))
+                    self.current_md.add_text(d.get("text", ""))
                     self._turn_text += d.get("text", "")
-                    self._scroll_bottom()
 
         elif t == "assistant" and not sub:
             for block in ev.get("message", {}).get("content", []):
-                if block.get("type") == "tool_use":
-                    self._commit_text()
-                    summary = summarize_tool(block.get("name"), block.get("input"))
-                    self.add_tool(block.get("id"), block.get("name", "outil"), summary)
-                    self._record({"kind": "tool", "name": block.get("name", "outil"),
-                                  "summary": summary})
+                if block.get("type") != "tool_use":
+                    continue
+                self._commit_text()
+                item = tool_item(block.get("name"), block.get("input"))
+                if self.current_group is None:
+                    rec = self._record({"kind": "tools", "items": []})
+                    self.new_group(rec, True)
+                self.current_group.add(item, block.get("id"))
+                self.tool_owner[block.get("id")] = self.current_group
+                if item.get("file") and block.get("name") in (
+                        "Write", "Edit", "MultiEdit", "NotebookEdit"):
+                    res = self.conv.setdefault("results", [])
+                    existing = next((r for r in res if r["path"] == item["file"]), None)
+                    if existing:
+                        res.remove(existing)
+                    res.insert(0, {"path": item["file"], "time": time.time()})
+                    changed = True
 
         elif t == "user":
             content = ev.get("message", {}).get("content", [])
             if isinstance(content, list):
                 for block in content:
                     if isinstance(block, dict) and block.get("type") == "tool_result":
-                        self.finish_tool(block.get("tool_use_id"),
-                                         bool(block.get("is_error")))
+                        g = self.tool_owner.pop(block.get("tool_use_id"), None)
+                        if g:
+                            g.finish(block.get("tool_use_id"), bool(block.get("is_error")))
 
         elif t == "result" or ("total_cost_usd" in ev and "duration_ms" in ev):
             self._commit_text()
             if ev.get("session_id"):
                 self.conv["session_id"] = ev["session_id"]
-            bits = []
-            if ev.get("duration_ms"):
-                bits.append(f"{ev['duration_ms'] / 1000:.1f} s")
-            if ev.get("num_turns"):
-                bits.append(f"{ev['num_turns']} tour(s)")
-            if ev.get("total_cost_usd") is not None:
-                bits.append(f"≈ {ev['total_cost_usd']:.3f} $")
             denials = ev.get("permission_denials") or []
             if denials:
                 names = sorted({d.get("tool_name", "?") for d in denials})
-                msg = ("Refusé faute de permission : " + ", ".join(names) +
-                       ". Change le mode de permission en haut et redemande.")
+                msg = ("Action denied for lack of permission (" + ", ".join(names) +
+                       "). Change the mode below the input box and ask again.")
                 self.add_info(msg, True)
                 self._record({"kind": "info", "text": msg, "error": True})
             if ev.get("is_error") and ev.get("result"):
                 self.add_info(str(ev["result"]), True)
                 self._record({"kind": "info", "text": str(ev["result"]), "error": True})
-            if bits:
-                self.add_info(" · ".join(bits))
+            changed = True
+
+        if changed and self.win.page is self:
+            self.win.refresh_panel()
         return False
 
     def _on_exit(self, code, err):
         self._commit_text()
-        for tid in list(self.tool_rows):
-            self.finish_tool(tid, False)
+        for g in self.groups:
+            g.finish_all()
         if code not in (0, None) and code != -signal.SIGTERM:
-            msg = (err or "").strip() or f"claude s'est arrêté (code {code})"
-            self.add_info(msg[-2000:], True)
-            self._record({"kind": "info", "text": msg[-2000:], "error": True})
+            msg = ((err or "").strip() or f"claude exited (code {code})")[-2000:]
+            self.add_info(msg, True)
+            self._record({"kind": "info", "text": msg, "error": True})
         self.proc = None
-        self.set_busy(False)
         self.conv["updated"] = time.time()
+        self.set_busy(False)
         self.win.store.upsert(self.conv)
         self.win.refresh_sidebar()
         return False
@@ -565,148 +1164,484 @@ class ChatPage(Gtk.Box):
                 os.killpg(self.proc.pid, signal.SIGTERM)
             except OSError:
                 self.proc.terminate()
-            self.add_info("Interrompu.")
-            self._record({"kind": "info", "text": "Interrompu."})
+            self.add_info("Stopped.")
+            self._record({"kind": "info", "text": "Stopped."})
 
     def set_busy(self, busy):
         self.busy = busy
-        self.win.update_controls()
+        if self.win.page is self:
+            self.win.update_composer()
+            self.win.refresh_panel()
 
 
 # --------------------------------------------------------------------------
-# Fenêtre principale
+# Main window
 # --------------------------------------------------------------------------
 
 class MainWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Claude")
-        self.set_default_size(1100, 760)
+        self.add_css_class("claude")
+        self.set_default_size(1440, 900)
         self.store = SessionStore()
+        self.settings = {}
         self.pages = {}
         self.page = None
+        self.mode = "code"
+        self.view = "chat"
         self._sidebar_updating = False
+        self.account = {}
 
-        # --- barre latérale ---
-        side_header = Adw.HeaderBar(show_end_title_buttons=False)
-        side_header.set_title_widget(Adw.WindowTitle(title="Conversations"))
-        new_btn = Gtk.Button(icon_name="list-add-symbolic",
-                             tooltip_text="Nouvelle conversation (Ctrl+N)")
-        new_btn.connect("clicked", lambda *_: self.new_conversation())
-        side_header.pack_start(new_btn)
+        root = Gtk.Box()
+        self.set_content(root)
 
-        self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
-        self.listbox.add_css_class("navigation-sidebar")
-        self.listbox.connect("row-selected", self._on_row_selected)
-        side_scroll = Gtk.ScrolledWindow(vexpand=True)
-        side_scroll.set_child(self.listbox)
-        side_view = Adw.ToolbarView()
-        side_view.add_top_bar(side_header)
-        side_view.set_content(side_scroll)
+        self.sidebar_rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_RIGHT,
+                                        reveal_child=True)
+        self.sidebar_rev.set_child(self._build_sidebar())
+        self.sidebar_rev.set_hexpand(False)
+        root.append(self.sidebar_rev)
 
-        # --- contenu ---
-        header = Adw.HeaderBar()
-        self.title_widget = Adw.WindowTitle(title="Claude", subtitle="")
-        header.set_title_widget(self.title_widget)
+        main = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+        main.add_css_class("main")
+        main.append(self._build_topbar())
+        body = Gtk.Box(vexpand=True)
+        center = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+        self.stack = Gtk.Stack(vexpand=True, transition_type=Gtk.StackTransitionType.CROSSFADE,
+                               transition_duration=120)
+        center.append(self.stack)
+        self.composer_area = self._build_composer()
+        center.append(self.composer_area)
+        body.append(center)
+        self.panel_rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_LEFT,
+                                      reveal_child=True)
+        self.panel_rev.set_child(self._build_panel())
+        self.panel_rev.set_hexpand(False)
+        body.append(self.panel_rev)
+        main.append(body)
+        root.append(main)
 
-        self.folder_btn = Gtk.Button(tooltip_text="Choisir le dossier de travail")
-        folder_content = Adw.ButtonContent(icon_name="folder-symbolic", label="Dossier")
-        self.folder_btn.set_child(folder_content)
-        self.folder_content = folder_content
-        self.folder_btn.connect("clicked", self._choose_folder)
-        header.pack_start(self.folder_btn)
-
-        self.perm_drop = Gtk.DropDown.new_from_strings([m[1] for m in PERMISSION_MODES])
-        self.perm_drop.set_tooltip_text("Ce que Claude a le droit de faire sans demander")
-        self.perm_drop.connect("notify::selected", self._on_perm_changed)
-        header.pack_end(self.perm_drop)
-
-        self.model_drop = Gtk.DropDown.new_from_strings([m[1] for m in MODELS])
-        self.model_drop.connect("notify::selected", self._on_model_changed)
-        header.pack_end(self.model_drop)
-
-        self.stack = Gtk.Stack(vexpand=True,
-                               transition_type=Gtk.StackTransitionType.CROSSFADE)
-
-        # zone de saisie
-        self.entry = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR,
-                                  top_margin=6, bottom_margin=6,
-                                  left_margin=8, right_margin=8)
-        self.entry.set_accepts_tab(False)
-        entry_scroll = Gtk.ScrolledWindow(hexpand=True, propagate_natural_height=True,
-                                          max_content_height=220)
-        entry_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        entry_scroll.set_child(self.entry)
-        keys = Gtk.EventControllerKey()
-        keys.connect("key-pressed", self._on_key)
-        self.entry.add_controller(keys)
-
-        self.send_btn = Gtk.Button(icon_name="mail-send-symbolic",
-                                   tooltip_text="Envoyer (Entrée)", valign=Gtk.Align.END)
-        self.send_btn.add_css_class("suggested-action")
-        self.send_btn.add_css_class("circular")
-        self.send_btn.connect("clicked", lambda *_: self._send())
-        self.stop_btn = Gtk.Button(icon_name="media-playback-stop-symbolic",
-                                   tooltip_text="Arrêter (Échap)", valign=Gtk.Align.END,
-                                   visible=False)
-        self.stop_btn.add_css_class("destructive-action")
-        self.stop_btn.add_css_class("circular")
-        self.stop_btn.connect("clicked", lambda *_: self.page and self.page.stop())
-
-        prompt_box = Gtk.Box(spacing=6)
-        prompt_box.add_css_class("prompt-box")
-        prompt_box.append(entry_scroll)
-        prompt_box.append(self.stop_btn)
-        prompt_box.append(self.send_btn)
-        prompt_clamp = Adw.Clamp(maximum_size=900, margin_start=12, margin_end=12,
-                                 margin_bottom=12, margin_top=6)
-        prompt_clamp.set_child(prompt_box)
-
-        content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        content_box.append(self.stack)
-        content_box.append(prompt_clamp)
-        content_view = Adw.ToolbarView()
-        content_view.add_top_bar(header)
-        content_view.set_content(content_box)
-
-        split = Adw.NavigationSplitView()
-        split.set_sidebar(Adw.NavigationPage(child=side_view, title="Conversations"))
-        split.set_content(Adw.NavigationPage(child=content_view, title="Claude"))
-        split.set_min_sidebar_width(220)
-        self.split = split
-        self.set_content(split)
-
-        # raccourcis
-        sc = Gtk.ShortcutController(scope=Gtk.ShortcutScope.GLOBAL)
-        sc.add_shortcut(Gtk.Shortcut.new(
-            Gtk.ShortcutTrigger.parse_string("<Control>n"),
-            Gtk.CallbackAction.new(lambda *_: self.new_conversation() or True)))
-        sc.add_shortcut(Gtk.Shortcut.new(
-            Gtk.ShortcutTrigger.parse_string("Escape"),
-            Gtk.CallbackAction.new(lambda *_: (self.page and self.page.stop()) or True)))
-        self.add_controller(sc)
+        self._build_views()
+        self._shortcuts()
 
         self.refresh_sidebar()
-        if self.store.items:
-            self.open_conversation(self.store.items[0]["id"])
+        convs = [c for c in self.store.items if c.get("mode") == self.mode]
+        if convs:
+            self.open_conversation(convs[0]["id"])
         else:
             self.new_conversation()
-
+        self._load_account()
         if not find_claude():
             GLib.idle_add(self._warn_no_claude)
 
+    # ---- construction --------------------------------------------------
+
+    def _build_sidebar(self):
+        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, width_request=288)
+        side.add_css_class("sidebar")
+
+        head = Gtk.Box(spacing=8, margin_start=12, margin_end=10, margin_top=6, margin_bottom=8)
+        hide = icon_button("panel-left", "Hide sidebar (Ctrl+B)", 18, FG_DIM)
+        hide.connect("clicked", lambda *_: self.toggle_sidebar())
+        head.append(hide)
+        self.mode_title = label("Code", "serif-title", hexpand=True)
+        head.append(self.mode_title)
+        seg = Gtk.Box(spacing=2)
+        seg.add_css_class("segment")
+        self.btn_chat = Gtk.ToggleButton(tooltip_text="Chat")
+        self.btn_chat.set_child(icon("chat", 17))
+        self.btn_code = Gtk.ToggleButton(tooltip_text="Code", group=self.btn_chat, active=True)
+        self.btn_code.set_child(icon("code", 17))
+        for b in (self.btn_chat, self.btn_code):
+            b.add_css_class("seg")
+            seg.append(b)
+        self.btn_chat.connect("toggled", lambda b: b.get_active() and self.set_mode("chat"))
+        self.btn_code.connect("toggled", lambda b: b.get_active() and self.set_mode("code"))
+        head.append(seg)
+        side.append(Gtk.WindowHandle(child=head))
+
+        nav = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2,
+                      margin_start=8, margin_end=8, margin_top=4)
+        self.nav_buttons = {}
+
+        def nav_btn(key, ic, text, cb, badge=None):
+            b = Gtk.Button()
+            b.add_css_class("nav")
+            row = Gtk.Box(spacing=12)
+            row.append(icon(ic, 18))
+            row.append(label(text))
+            if badge:
+                row.append(label(badge, "badge"))
+            b.set_child(row)
+            b.connect("clicked", lambda *_: cb())
+            nav.append(b)
+            self.nav_buttons[key] = b
+            return b
+
+        nav_btn("new", "plus", "New", self.new_conversation)
+        nav_btn("search", "search", "Search", lambda: self.show_view("search"))
+        nav_btn("projects", "projects", "Projects", lambda: self.show_view("projects"), "Beta")
+        nav_btn("artifacts", "artifacts", "Artifacts", lambda: self.show_view("artifacts"))
+        nav_btn("plugins", "plug", "Plugins", lambda: self.show_view("plugins"))
+        more = nav_btn("more", "dots", "More", lambda: self.more_pop.popup())
+        self.more_pop = menu_popover([
+            ("folder", "Change working folder…", self.choose_folder),
+            ("share", "Export conversation…", self.export_conversation),
+            None,
+            ("keyboard", "Keyboard shortcuts", self.show_shortcuts),
+            ("info", "About", self.show_about),
+        ], more)
+        side.append(nav)
+
+        rec_head = Gtk.Button()
+        rec_head.add_css_class("flat")
+        rec_head.set_halign(Gtk.Align.START)
+        rec_head.set_margin_start(14)
+        rec_head.set_margin_top(22)
+        rec_head.set_margin_bottom(4)
+        rh = Gtk.Box(spacing=4)
+        rh.append(label("Recents", ("dim", "small")))
+        self.rec_chev = icon("chev-down", 13, FG_DIM)
+        rh.append(self.rec_chev)
+        rec_head.set_child(rh)
+        rec_head.connect("clicked", self._toggle_recents)
+        side.append(rec_head)
+
+        self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self.listbox.add_css_class("recents")
+        self.listbox.connect("row-selected", self._on_row_selected)
+        self.rec_rev = Gtk.Revealer(reveal_child=True, vexpand=True)
+        sc = Gtk.ScrolledWindow(vexpand=True, margin_start=8, margin_end=8)
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.set_child(self.listbox)
+        self.rec_rev.set_child(sc)
+        side.append(self.rec_rev)
+
+        acc = Gtk.Button()
+        acc.add_css_class("account")
+        acc.set_margin_start(6)
+        acc.set_margin_end(6)
+        acc.set_margin_bottom(6)
+        arow = Gtk.Box(spacing=10)
+        name = GLib.get_real_name()
+        if not name or name == "Unknown":
+            name = GLib.get_user_name()
+        self.user_name = name
+        av = label(name[:1].upper(), "avatar", xalign=0.5)
+        av.set_valign(Gtk.Align.CENTER)
+        arow.append(av)
+        self.account_lbl = label("", ellipsize=Pango.EllipsizeMode.END, hexpand=True)
+        self._set_account_label("Claude Code")
+        arow.append(self.account_lbl)
+        arow.append(icon("chev-updown", 15, FG_DIM))
+        acc.set_child(arow)
+        self.account_pop = Gtk.Popover(has_arrow=False)
+        self.account_pop.set_parent(acc)
+        acc.connect("clicked", lambda *_: self._show_account())
+        side.append(acc)
+        return side
+
+    def _set_account_label(self, plan):
+        self.account_lbl.set_markup(f"{esc(self.user_name)}"
+                                    f'<span foreground="{FG_DIM}"> · {esc(plan)}</span>')
+
+    def _build_topbar(self):
+        bar = Gtk.Box(spacing=6, margin_start=10, margin_end=8)
+        bar.add_css_class("topbar")
+        self.show_side_btn = icon_button("panel-left", "Show sidebar", 18, FG_DIM)
+        self.show_side_btn.connect("clicked", lambda *_: self.toggle_sidebar())
+        self.show_side_btn.set_visible(False)
+        bar.append(self.show_side_btn)
+        self.title_lbl = label("", "title15", ellipsize=Pango.EllipsizeMode.END)
+        self.title_lbl.set_margin_start(8)
+        self.title_lbl.set_max_width_chars(60)
+        bar.append(self.title_lbl)
+        self.title_menu_btn = icon_button("dots", "Conversation options", 16, FG_DIM)
+        self.title_menu_btn.connect("clicked", lambda *_: self._conv_menu(
+            self.page.conv["id"], self.title_menu_btn) if self.page else None)
+        bar.append(self.title_menu_btn)
+        bar.append(Gtk.Box(hexpand=True))
+        b = icon_button("share", "Export conversation as Markdown", 18, FG_DIM)
+        b.connect("clicked", lambda *_: self.export_conversation())
+        bar.append(b)
+        self.expand_btn = Gtk.ToggleButton(tooltip_text="Expand tool details")
+        self.expand_btn.set_child(icon("list", 18, FG_DIM))
+        self.expand_btn.add_css_class("ib")
+        self.expand_btn.set_valign(Gtk.Align.CENTER)
+        self.expand_btn.connect("toggled", lambda b: self.page and
+                                self.page.set_all_expanded(b.get_active()))
+        bar.append(self.expand_btn)
+        b = icon_button("panel-right", "Show / hide the right panel", 18, FG_DIM)
+        b.connect("clicked", lambda *_: self.panel_rev.set_reveal_child(
+            not self.panel_rev.get_reveal_child()))
+        bar.append(b)
+        bar.append(Gtk.WindowControls(side=Gtk.PackType.END, margin_start=6))
+        return Gtk.WindowHandle(child=bar)
+
+    def _build_composer(self):
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        clamp = Adw.Clamp(maximum_size=770, tightening_threshold=600,
+                          margin_start=16, margin_end=16, margin_bottom=10)
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        clamp.set_child(inner)
+
+        box = Gtk.Box(spacing=6)
+        box.add_css_class("composer")
+        plus = Gtk.MenuButton(valign=Gtk.Align.END, tooltip_text="Add")
+        plus.add_css_class("ib")
+        plus.set_child(icon("plus", 18, FG))
+        plus.set_popover(menu_popover([
+            ("attach", "Mention a file…", self.attach_file),
+            ("folder", "Change working folder…", self.choose_folder),
+            ("plus", "Add a folder to the session…", self.add_dir),
+        ]))
+        box.append(plus)
+
+        self.entry = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=8,
+                                  bottom_margin=8, left_margin=4, right_margin=4)
+        self.entry.set_accepts_tab(False)
+        ov = Gtk.Overlay(hexpand=True)
+        esc_sc = Gtk.ScrolledWindow(hexpand=True, propagate_natural_height=True,
+                                    max_content_height=260)
+        esc_sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        esc_sc.set_child(self.entry)
+        ov.set_child(esc_sc)
+        self.placeholder = label("Describe a task or ask a question", "placeholder",
+                                 can_target=False)
+        self.placeholder.set_valign(Gtk.Align.START)
+        self.placeholder.set_margin_top(8)
+        self.placeholder.set_margin_start(6)
+        ov.add_overlay(self.placeholder)
+        self.entry.get_buffer().connect("changed", lambda b: self.placeholder.set_visible(
+            b.get_char_count() == 0))
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self._on_key)
+        self.entry.add_controller(keys)
+        box.append(ov)
+
+        self.send_btn = icon_button("enter", "Send (Enter)", 19, FG)
+        self.send_btn.set_valign(Gtk.Align.END)
+        self.send_btn.connect("clicked", lambda *_: self._send())
+        self.stop_btn = icon_button("stop", "Stop (Esc)", 18, FG)
+        self.stop_btn.set_valign(Gtk.Align.END)
+        self.stop_btn.set_visible(False)
+        self.stop_btn.connect("clicked", lambda *_: self.page and self.page.stop())
+        mic = icon_button("mic", "Voice dictation (not available)", 18, FG)
+        mic.set_valign(Gtk.Align.END)
+        mic.set_sensitive(False)
+        box.append(self.send_btn)
+        box.append(self.stop_btn)
+        box.append(mic)
+        inner.append(box)
+
+        opts = Gtk.Box(spacing=2, halign=Gtk.Align.END, margin_end=4)
+        self.model_btn = self._pill_menu(MODELS, "model")
+        self.effort_btn = self._pill_menu(EFFORTS, "effort")
+        self.perm_btn = self._pill_menu(PERMS, "permission_mode")
+        opts.append(self.model_btn)
+        opts.append(self.effort_btn)
+        opts.append(self.perm_btn)
+        ring_box = Gtk.Box(margin_start=8, valign=Gtk.Align.CENTER)
+        self.ring = ContextRing(15)
+        self.ring_spinner = Gtk.Spinner(visible=False)
+        ring_box.append(self.ring)
+        ring_box.append(self.ring_spinner)
+        opts.append(ring_box)
+        inner.append(opts)
+        outer.append(clamp)
+        return outer
+
+    def _pill_menu(self, options, key):
+        mb = Gtk.MenuButton()
+        mb.add_css_class("pill")
+        mb.set_always_show_arrow(False)
+        lbl = label("")
+        mb.set_child(lbl)
+        mb.lbl = lbl
+        pop = Gtk.Popover(has_arrow=False)
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        mb.checks = {}
+        for value, name, desc in options:
+            b = Gtk.Button()
+            b.add_css_class("menuitem")
+            row = Gtk.Box(spacing=12)
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+            col.append(label(name))
+            col.append(label(desc, ("dim", "small")))
+            row.append(col)
+            chk = icon("check", 16, FG)
+            row.append(chk)
+            mb.checks[value] = chk
+            b.set_child(row)
+
+            def pick(_b, value=value):
+                pop.popdown()
+                if self.page:
+                    self.page.conv[key] = value
+                    self.store.upsert(self.page.conv)
+                    self.update_composer()
+            b.connect("clicked", pick)
+            vb.append(b)
+        pop.set_child(vb)
+        mb.set_popover(pop)
+        mb.key = key
+        mb.options = options
+        return mb
+
+    def _build_panel(self):
+        sc = Gtk.ScrolledWindow(width_request=316)
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.add_css_class("rightpanel")
+        self.panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0,
+                             margin_start=16, margin_end=12, margin_top=14, margin_bottom=14)
+        sc.set_child(self.panel)
+        return sc
+
+    def _build_views(self):
+        # Search
+        v = self._view_box("Search")
+        self.search_entry = Gtk.Entry(placeholder_text="Search conversations…")
+        self.search_entry.add_css_class("search")
+        self.search_entry.connect("changed", lambda *_: self._fill_search())
+        v.inner.append(self.search_entry)
+        self.search_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.search_list.add_css_class("plain")
+        self.search_list.connect("row-activated", lambda _l, r: self.open_conversation(r.cid))
+        v.inner.append(self.search_list)
+        self.stack.add_named(v, "view:search")
+
+        v = self._view_box("Projects", "New project", self.new_project)
+        self.projects_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.projects_list.add_css_class("plain")
+        self.projects_list.connect("row-activated", lambda _l, r: self.new_conversation(r.path))
+        v.inner.append(self.projects_list)
+        self.stack.add_named(v, "view:projects")
+
+        v = self._view_box("Artifacts")
+        v.inner.append(label("Files created or edited by Claude in your conversations.",
+                             ("dim", "title15")))
+        self.artifacts_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.artifacts_list.add_css_class("plain")
+        self.artifacts_list.connect("row-activated", lambda _l, r: open_path(r.path))
+        v.inner.append(self.artifacts_list)
+        self.stack.add_named(v, "view:artifacts")
+
+        v = self._view_box("Plugins", "Refresh", self._fill_plugins)
+        self.plugins_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        v.inner.append(self.plugins_box)
+        self.stack.add_named(v, "view:plugins")
+
+    def _view_box(self, title, action=None, cb=None):
+        sc = Gtk.ScrolledWindow(vexpand=True)
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        clamp = Adw.Clamp(maximum_size=760)
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16,
+                        margin_top=48, margin_bottom=40, margin_start=24, margin_end=24)
+        head = Gtk.Box()
+        head.append(label(title, "viewtitle", hexpand=True))
+        if action:
+            b = Gtk.Button(label=action)
+            b.add_css_class("primary")
+            b.set_valign(Gtk.Align.CENTER)
+            b.connect("clicked", lambda *_: cb())
+            head.append(b)
+        inner.append(head)
+        clamp.set_child(inner)
+        sc.set_child(clamp)
+        sc.inner = inner
+        return sc
+
+    def _shortcuts(self):
+        sc = Gtk.ShortcutController(scope=Gtk.ShortcutScope.GLOBAL)
+
+        def add(trigger, fn):
+            sc.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(trigger),
+                                             Gtk.CallbackAction.new(lambda *_: fn() or True)))
+        add("<Control>n", self.new_conversation)
+        add("<Control>k", lambda: self.show_view("search"))
+        add("<Control>b", self.toggle_sidebar)
+        add("Escape", lambda: self.page and self.page.busy and self.page.stop())
+        self.add_controller(sc)
+
+    # ---- navigation ----------------------------------------------------
+
+    def set_mode(self, mode):
+        if mode == self.mode:
+            return
+        self.mode = mode
+        self.mode_title.set_label("Chat" if mode == "chat" else "Code")
+        self.refresh_sidebar()
+        if self.page and self.page.conv.get("mode") == mode and self.view == "chat":
+            return
+        convs = [c for c in self.store.items if c.get("mode") == mode]
+        if convs:
+            self.open_conversation(convs[0]["id"])
+        else:
+            self.new_conversation()
+
+    def toggle_sidebar(self):
+        on = not self.sidebar_rev.get_reveal_child()
+        self.sidebar_rev.set_reveal_child(on)
+        self.show_side_btn.set_visible(not on)
+
+    def _toggle_recents(self, *_):
+        on = not self.rec_rev.get_reveal_child()
+        self.rec_rev.set_reveal_child(on)
+        parent = self.rec_chev.get_parent()
+        new = icon("chev-down" if on else "chev-right", 13, FG_DIM)
+        parent.insert_child_after(new, self.rec_chev)
+        parent.remove(self.rec_chev)
+        self.rec_chev = new
+
+    def show_view(self, name):
+        self.view = name
+        for k, b in self.nav_buttons.items():
+            (b.add_css_class if k == name else b.remove_css_class)("active")
+        self.stack.set_visible_child_name("view:" + name)
+        self.composer_area.set_visible(False)
+        self._select_row(None)
+        titles = {"search": "Search", "projects": "Projects", "artifacts": "Artifacts",
+                  "plugins": "Plugins"}
+        self.title_lbl.set_label(titles.get(name, ""))
+        self.title_menu_btn.set_visible(False)
+        if name == "search":
+            self._fill_search()
+            self.search_entry.grab_focus()
+        elif name == "projects":
+            self._fill_projects()
+        elif name == "artifacts":
+            self._fill_artifacts()
+        elif name == "plugins":
+            self._fill_plugins()
+
     # ---- conversations -------------------------------------------------
 
-    def new_conversation(self):
-        last_cwd = self.page.conv.get("cwd") if self.page else None
+    def new_conversation(self, cwd=None):
+        prev = self.page.conv if self.page else {}
+        if cwd is not None and self.mode == "chat":
+            self.mode = "code"
+            self.btn_code.set_active(True)
+        if cwd is None:
+            cwd = (prev.get("cwd") if prev.get("mode") == "code" else None) or next(
+                (c.get("cwd") for c in self.store.items if c.get("mode") == "code"
+                 and c.get("cwd")), os.path.expanduser("~"))
+        # reuse an existing empty conversation instead of creating another one
+        for c in self.store.items:
+            if (not c.get("history") and c.get("mode") == self.mode
+                    and (self.mode == "chat" or c.get("cwd") == cwd)):
+                self.open_conversation(c["id"])
+                return
         conv = {
             "id": uuid.uuid4().hex,
-            "title": "Nouvelle conversation",
-            "cwd": last_cwd or os.path.expanduser("~"),
-            "permission_mode": (self.page.conv.get("permission_mode", "default")
-                                if self.page else "default"),
-            "model": self.page.conv.get("model", "") if self.page else "",
+            "title": "New conversation",
+            "mode": self.mode,
+            "cwd": cwd if self.mode == "code" else "",
+            "add_dirs": [],
+            "permission_mode": prev.get("permission_mode", "auto"),
+            "model": prev.get("model", ""),
+            "effort": prev.get("effort", ""),
             "session_id": None,
             "history": [],
+            "results": [],
             "updated": time.time(),
         }
         self.store.upsert(conv)
@@ -717,15 +1652,26 @@ class MainWindow(Adw.ApplicationWindow):
         conv = self.store.get(local_id)
         if not conv:
             return
+        if conv.get("mode") != self.mode:
+            self.mode = conv.get("mode", "code")
+            self.mode_title.set_label("Chat" if self.mode == "chat" else "Code")
+            (self.btn_chat if self.mode == "chat" else self.btn_code).set_active(True)
+            self.refresh_sidebar()
         if local_id not in self.pages:
             page = ChatPage(self, conv)
             self.pages[local_id] = page
             self.stack.add_named(page, local_id)
         self.page = self.pages[local_id]
+        self.view = "chat"
+        for b in self.nav_buttons.values():
+            b.remove_css_class("active")
         self.stack.set_visible_child_name(local_id)
+        self.composer_area.set_visible(True)
+        self.title_menu_btn.set_visible(True)
         self._select_row(local_id)
-        self.split.set_show_content(True)
-        self.update_controls()
+        self.expand_btn.set_active(False)
+        self.update_composer()
+        self.refresh_panel()
         self.entry.grab_focus()
 
     def delete_conversation(self, local_id):
@@ -734,12 +1680,14 @@ class MainWindow(Adw.ApplicationWindow):
             page.stop()
             self.stack.remove(page)
         self.store.delete(local_id)
-        if self.page is page:
+        was_current = self.page is page or (self.page and self.page.conv["id"] == local_id)
+        if was_current:
             self.page = None
         self.refresh_sidebar()
-        if self.page is None:
-            if self.store.items:
-                self.open_conversation(self.store.items[0]["id"])
+        if was_current:
+            convs = [c for c in self.store.items if c.get("mode") == self.mode]
+            if convs:
+                self.open_conversation(convs[0]["id"])
             else:
                 self.new_conversation()
 
@@ -747,36 +1695,37 @@ class MainWindow(Adw.ApplicationWindow):
         self._sidebar_updating = True
         self.listbox.remove_all()
         for conv in self.store.items:
+            if conv.get("mode", "code") != self.mode:
+                continue
+            if not conv.get("history") and not (self.page and self.page.conv is conv):
+                continue
             row = Gtk.ListBoxRow()
-            row.local_id = conv["id"]
-            box = Gtk.Box(spacing=6, margin_top=4, margin_bottom=4)
-            texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
-            title = Gtk.Label(label=conv.get("title") or "Sans titre", xalign=0,
-                              ellipsize=Pango.EllipsizeMode.END)
-            sub = Gtk.Label(label=self._short_path(conv.get("cwd", "")), xalign=0,
-                            ellipsize=Pango.EllipsizeMode.MIDDLE)
-            sub.add_css_class("dim-label")
-            sub.add_css_class("caption")
-            texts.append(title)
-            texts.append(sub)
-            del_btn = Gtk.Button(icon_name="user-trash-symbolic",
-                                 tooltip_text="Supprimer", valign=Gtk.Align.CENTER)
-            del_btn.add_css_class("flat")
-            del_btn.connect("clicked", lambda _b, lid=conv["id"]:
-                            self._confirm_delete(lid))
-            box.append(texts)
-            box.append(del_btn)
+            row.cid = conv["id"]
+            box = Gtk.Box(spacing=4)
+            title = label(conv.get("title") or "Untitled", hexpand=True,
+                          ellipsize=Pango.EllipsizeMode.END, width_chars=1, max_width_chars=1)
+            title.set_tooltip_text(conv.get("title"))
+            box.append(title)
+            page = self.pages.get(conv["id"])
+            if page and page.busy:
+                box.append(Gtk.Spinner(spinning=True))
+            mbtn = icon_button("dots", "Options", 16, FG)
+            mbtn.add_css_class("rowmenu")
+            mbtn.connect("clicked", lambda b, cid=conv["id"]: self._conv_menu(cid, b))
+            box.append(mbtn)
             row.set_child(box)
             self.listbox.append(row)
-        if self.page:
+        if self.page and self.view == "chat":
             self._select_row(self.page.conv["id"])
         self._sidebar_updating = False
 
     def _select_row(self, local_id):
         self._sidebar_updating = True
+        if local_id is None:
+            self.listbox.unselect_all()
         row = self.listbox.get_first_child()
-        while row:
-            if getattr(row, "local_id", None) == local_id:
+        while row and local_id:
+            if getattr(row, "cid", None) == local_id:
                 self.listbox.select_row(row)
                 break
             row = row.get_next_sibling()
@@ -785,60 +1734,357 @@ class MainWindow(Adw.ApplicationWindow):
     def _on_row_selected(self, _lb, row):
         if self._sidebar_updating or row is None:
             return
-        self.open_conversation(row.local_id)
+        self.open_conversation(row.cid)
 
-    def _confirm_delete(self, local_id):
-        conv = self.store.get(local_id)
-        dlg = Adw.MessageDialog(transient_for=self, heading="Supprimer la conversation ?",
-                                body=conv.get("title", "") if conv else "")
-        dlg.add_response("cancel", "Annuler")
-        dlg.add_response("delete", "Supprimer")
-        dlg.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
-        dlg.connect("response", lambda _d, r: r == "delete" and
-                    self.delete_conversation(local_id))
-        dlg.present()
+    def _conv_menu(self, cid, anchor):
+        pop = menu_popover([
+            ("pencil", "Rename", lambda: self._rename(cid, anchor)),
+            ("folder", "Open folder", lambda: open_path(
+                (self.store.get(cid) or {}).get("cwd") or CHAT_DIR)),
+            None,
+            ("trash", "Delete", lambda: self._confirm_delete(cid)),
+        ], anchor)
+        pop.connect("closed", lambda p: GLib.idle_add(lambda: p.unparent() and False))
+        pop.popup()
 
-    # ---- contrôles -----------------------------------------------------
+    def _rename(self, cid, anchor):
+        conv = self.store.get(cid)
+        if not conv:
+            return
+        pop = Gtk.Popover(has_arrow=False)
+        e = Gtk.Entry(text=conv.get("title", ""), width_chars=30)
+        e.add_css_class("rename")
 
-    @staticmethod
-    def _short_path(p):
-        home = os.path.expanduser("~")
-        return "~" + p[len(home):] if p.startswith(home) else p
+        def done(*_):
+            t = e.get_text().strip()
+            if t:
+                conv["title"] = t
+                self.store.upsert(conv)
+                self.refresh_sidebar()
+                self.update_composer()
+            pop.popdown()
+        e.connect("activate", done)
+        pop.set_child(e)
+        pop.set_parent(anchor if anchor.get_root() else self.title_lbl)
+        pop.connect("closed", lambda p: GLib.idle_add(lambda: p.unparent() and False))
+        pop.popup()
+        e.grab_focus()
 
-    def update_controls(self):
+    def _confirm_delete(self, cid):
+        conv = self.store.get(cid)
+        dlg = Gtk.AlertDialog(message="Delete this conversation?",
+                              detail=(conv or {}).get("title", ""),
+                              buttons=["Cancel", "Delete"], cancel_button=0,
+                              default_button=0)
+
+        def done(d, res):
+            try:
+                if d.choose_finish(res) == 1:
+                    self.delete_conversation(cid)
+            except GLib.Error:
+                pass
+        dlg.choose(self, None, done)
+
+    # ---- panels --------------------------------------------------------
+
+    def update_composer(self):
         if not self.page:
             return
         conv = self.page.conv
         busy = self.page.busy
         self.send_btn.set_visible(not busy)
         self.stop_btn.set_visible(busy)
-        self.title_widget.set_title(conv.get("title") or "Claude")
-        self.title_widget.set_subtitle(self._short_path(conv.get("cwd", "")))
-        self.folder_content.set_label(os.path.basename(conv.get("cwd", "").rstrip("/"))
-                                      or "/")
-        # le dossier ne peut plus changer une fois la session démarrée
-        self.folder_btn.set_sensitive(not conv.get("session_id") and not busy)
-        modes = [m[0] for m in PERMISSION_MODES]
-        mode = conv.get("permission_mode", "default")
-        self.perm_drop.set_selected(modes.index(mode) if mode in modes else 0)
-        models = [m[0] for m in MODELS]
-        model = conv.get("model", "")
-        self.model_drop.set_selected(models.index(model) if model in models else 0)
+        self.ring.set_visible(not busy)
+        self.ring_spinner.set_visible(busy)
+        self.ring_spinner.set_spinning(busy)
+        self.title_lbl.set_label(conv.get("title") or "New conversation")
+        code = conv.get("mode") == "code"
+        self.perm_btn.set_visible(code)
+        for mb in (self.model_btn, self.effort_btn, self.perm_btn):
+            val = conv.get(mb.key, "auto" if mb.key == "permission_mode" else "")
+            for v, chk in mb.checks.items():
+                chk.set_opacity(1 if v == val else 0)
+            name = next((o[1] for o in mb.options if o[0] == val), val)
+            if mb is self.model_btn:
+                seen = conv.get("model_seen") or self.settings.get("last_model")
+                if not val:
+                    name = pretty_model(seen) or "Model"
+                elif seen and seen.lower().find(val) >= 0:
+                    name = pretty_model(seen)
+                mb.lbl.set_markup(f"{esc(name)}")
+            elif mb is self.effort_btn:
+                mb.lbl.set_markup(f'<span foreground="{FG_DIM}">'
+                                  f'{esc(name if val else "Effort")}</span>')
+            else:
+                mb.lbl.set_markup(esc(name))
+        ctx = conv.get("context") or {}
+        if ctx.get("used"):
+            self.ring.set_fraction(ctx["used"] / (ctx.get("window") or 200000))
+            self.ring.set_tooltip_text(f"Context: {ctx['used']:,} tokens".replace(",", " "))
+        else:
+            self.ring.set_fraction(0)
 
-    def _on_perm_changed(self, drop, _p):
-        if self.page:
-            self.page.conv["permission_mode"] = PERMISSION_MODES[drop.get_selected()][0]
-            self.store.upsert(self.page.conv)
+    def refresh_panel(self):
+        clear(self.panel)
+        if not self.page:
+            return
+        conv = self.page.conv
+        code = conv.get("mode") == "code"
 
-    def _on_model_changed(self, drop, _p):
-        if self.page:
-            self.page.conv["model"] = MODELS[drop.get_selected()][0]
-            self.store.upsert(self.page.conv)
+        def sect(text, top=6):
+            lbl = label(text, "sect")
+            lbl.set_margin_top(top)
+            lbl.set_margin_bottom(8)
+            self.panel.append(lbl)
 
-    def _choose_folder(self, *_):
-        dlg = Gtk.FileDialog(title="Dossier de travail de Claude")
-        if self.page and self.page.conv.get("cwd"):
-            dlg.set_initial_folder(Gio.File.new_for_path(self.page.conv["cwd"]))
+        def item_row(ic, text, tooltip=None, action=None, dim=False):
+            row = Gtk.Box(spacing=12, margin_top=5, margin_bottom=5)
+            row.append(icon(ic, 18, FG_DIM if dim else FG))
+            lbl = label(text, "title15" if not dim else ("title15", "dim"), hexpand=True,
+                        ellipsize=Pango.EllipsizeMode.MIDDLE)
+            if tooltip:
+                lbl.set_tooltip_text(tooltip)
+            row.append(lbl)
+            if action:
+                row.append(action)
+            self.panel.append(row)
+
+        def sep():
+            s = separator()
+            s.set_margin_top(14)
+            s.set_margin_bottom(14)
+            self.panel.append(s)
+
+        def link_row(text, value_widget, popover_items):
+            b = Gtk.MenuButton()
+            b.add_css_class("link-row")
+            row = Gtk.Box(spacing=6)
+            row.append(label(text, "sect"))
+            row.append(icon("chev-right", 14, FG_DIM))
+            row.append(Gtk.Box(hexpand=True))
+            row.append(value_widget)
+            b.set_child(row)
+            pop = Gtk.Popover(has_arrow=False)
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=6,
+                         margin_bottom=6, margin_start=6, margin_end=6)
+            for t, d in popover_items:
+                vb.append(label(t, "dim" if d else (), wrap=True, max_width_chars=40))
+            pop.set_child(vb)
+            b.set_popover(pop)
+            self.panel.append(b)
+
+        sect("Environment", 0)
+        if code:
+            gear = icon_button("gear", "Change working folder", 17, FG)
+            gear.connect("clicked", lambda *_: self.choose_folder())
+            cwd = conv.get("cwd", "")
+            item_row("folder", os.path.basename(cwd.rstrip("/")) or "/", cwd, gear)
+            repo = git_repo_name(cwd) if cwd else None
+            add = icon_button("plus", "Add a folder to the session", 17, FG)
+            add.connect("clicked", lambda *_: self.add_dir())
+            item_row("book", repo or "No git repository", cwd, add, dim=not repo)
+            for d in conv.get("add_dirs", []):
+                rm = icon_button("x", "Remove", 15, FG_DIM)
+                rm.connect("clicked", lambda _b, d=d: self._remove_dir(d))
+                item_row("folder", short_path(d), d, rm)
+        else:
+            item_row("cloud", "Chat", "Chat with no tools and no file access")
+            item_row("info", "No file access", dim=True)
+        sep()
+
+        ctx = conv.get("context") or {}
+        used, window = ctx.get("used", 0), ctx.get("window") or 200000
+        pct = round(100 * used / window) if used else 0
+        val = Gtk.Box(spacing=8)
+        val.append(label(f"{pct} %", ("dim", "title15")))
+        bar = PillBar()
+        bar.set_fraction(used / window if used else 0)
+        val.append(bar)
+        link_row("Context", val, [
+            ("Context window used", False),
+            (f"{used:,} / {window:,} tokens", True),
+            ("Claude Code compacts it automatically when it fills up.", True)])
+        sep()
+
+        conns = conv.get("connectors") or []
+        ok = [c for c in conns if c.get("status") == "connected"]
+        items = [("MCP servers in this session", False)]
+        items += [(f"{c['name']} — {c.get('status')}", True) for c in conns] or [
+            ("None. Add one with \"claude mcp add\".", True)]
+        link_row("Connectors", label(f"Connected: {len(ok)}", ("dim", "title15")), items)
+        sep()
+
+        sect("Results", 0)
+        results = conv.get("results") or []
+        if not results:
+            self.panel.append(label("Files created or edited will show up here.",
+                                    ("dim", "small"), wrap=True))
+        for r in results[:40]:
+            self.panel.append(self._file_button(r["path"]))
+
+    def _file_button(self, path, subtitle=None):
+        b = Gtk.Button()
+        b.add_css_class("link-row")
+        row = Gtk.Box(spacing=12)
+        ext = os.path.splitext(path)[1].lower()
+        ic = ("image" if ext in (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")
+              else "code" if ext in (".py", ".js", ".ts", ".tsx", ".jsx", ".rs", ".go", ".c",
+                                     ".cpp", ".h", ".java", ".sh", ".rb", ".php", ".css",
+                                     ".html", ".json", ".toml", ".yaml", ".yml")
+              else "file")
+        exists = os.path.exists(path)
+        row.append(icon(ic, 18, FG if exists else FG_DIM))
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        col.append(label(os.path.basename(path), "title15" if exists else ("title15", "dim"),
+                         ellipsize=Pango.EllipsizeMode.MIDDLE))
+        if subtitle:
+            col.append(label(subtitle, ("dim", "small"), ellipsize=Pango.EllipsizeMode.MIDDLE))
+        row.append(col)
+        b.set_child(row)
+        b.set_tooltip_text(path if exists else path + " (not found)")
+        b.connect("clicked", lambda *_: open_path(path))
+        return b
+
+    # ---- views ---------------------------------------------------------
+
+    def _fill_search(self):
+        q = self.search_entry.get_text().strip().lower()
+        self.search_list.remove_all()
+        for c in self.store.items:
+            if not c.get("history"):
+                continue
+            hay = (c.get("title", "") + " " + " ".join(
+                h.get("text", "") for h in c["history"] if "text" in h)).lower()
+            if q and q not in hay:
+                continue
+            row = Gtk.ListBoxRow()
+            row.cid = c["id"]
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            col.append(label(c.get("title", ""), "title15", ellipsize=Pango.EllipsizeMode.END))
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(c.get("updated", 0)))
+            where = "Chat" if c.get("mode") == "chat" else short_path(c.get("cwd", ""))
+            col.append(label(f"{where} · {when}", ("dim", "small"),
+                             ellipsize=Pango.EllipsizeMode.MIDDLE))
+            row.set_child(col)
+            self.search_list.append(row)
+
+    def _fill_projects(self):
+        self.projects_list.remove_all()
+        projects = {}
+        for c in self.store.items:
+            if c.get("mode") == "code" and c.get("cwd") and c.get("history"):
+                p = projects.setdefault(c["cwd"], {"n": 0, "updated": 0})
+                p["n"] += 1
+                p["updated"] = max(p["updated"], c.get("updated", 0))
+        if not projects:
+            self.projects_list.append(Gtk.ListBoxRow(child=label(
+                "No projects yet. Click \"New project\".", "dim"),
+                activatable=False))
+        for path, p in sorted(projects.items(), key=lambda kv: -kv[1]["updated"]):
+            row = Gtk.ListBoxRow()
+            row.path = path
+            box = Gtk.Box(spacing=14)
+            box.append(icon("folder", 20))
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, hexpand=True)
+            col.append(label(os.path.basename(path.rstrip("/")) or "/", "title15"))
+            col.append(label(f"{short_path(path)} · "
+                             f"{plural(p['n'], '1 conversation', 'N conversations')}",
+                             ("dim", "small"), ellipsize=Pango.EllipsizeMode.MIDDLE))
+            box.append(col)
+            box.append(icon("plus", 16, FG_DIM))
+            row.set_child(box)
+            row.set_tooltip_text("New conversation in this folder")
+            self.projects_list.append(row)
+
+    def _fill_artifacts(self):
+        self.artifacts_list.remove_all()
+        seen = []
+        for c in self.store.items:
+            for r in c.get("results", []):
+                seen.append((r.get("time", 0), r["path"], c.get("title", "")))
+        seen.sort(reverse=True)
+        done = set()
+        for _t, path, title in seen:
+            if path in done:
+                continue
+            done.add(path)
+            row = Gtk.ListBoxRow()
+            row.path = path
+            btn = self._file_button(path, f"{short_path(os.path.dirname(path))} · {title}")
+            btn.set_can_target(False)
+            row.set_child(btn)
+            self.artifacts_list.append(row)
+        if not done:
+            self.artifacts_list.append(Gtk.ListBoxRow(
+                child=label("No files yet.", "dim"), activatable=False))
+
+    def _fill_plugins(self):
+        clear(self.plugins_box)
+        claude = find_claude()
+        if not claude:
+            self.plugins_box.append(label("Claude Code is not installed.", "dim"))
+            return
+        for title, args in (("MCP servers", ["mcp", "list"]),
+                            ("Plugins", ["plugin", "list"])):
+            self.plugins_box.append(label(title, "sect"))
+            tv = Gtk.TextView(editable=False, cursor_visible=False, top_margin=12,
+                              bottom_margin=12, left_margin=14, right_margin=14,
+                              wrap_mode=Gtk.WrapMode.WORD_CHAR)
+            tv.add_css_class("mono")
+            tv.get_buffer().set_text("Loading…")
+            frame = Gtk.Frame(child=tv)
+            frame.add_css_class("codeblock")
+            self.plugins_box.append(frame)
+
+            def run(args=args, tv=tv):
+                try:
+                    out = subprocess.run([claude] + args, capture_output=True, text=True,
+                                         timeout=60, stdin=subprocess.DEVNULL)
+                    text = (out.stdout + out.stderr).strip() or "(nothing)"
+                except (OSError, subprocess.SubprocessError) as e:
+                    text = str(e)
+                GLib.idle_add(lambda: tv.get_buffer().set_text(text) and False)
+            threading.Thread(target=run, daemon=True).start()
+        self.plugins_box.append(label(
+            "To add more, run \"claude mcp add …\" or \"claude plugin install …\" "
+            "in a terminal.", ("dim", "small"), wrap=True))
+
+    # ---- actions -------------------------------------------------------
+
+    def choose_folder(self):
+        if not self.page:
+            return
+        dlg = Gtk.FileDialog(title="Claude's working folder")
+        cwd = self.page.conv.get("cwd")
+        if cwd and os.path.isdir(cwd):
+            dlg.set_initial_folder(Gio.File.new_for_path(cwd))
+
+        def done(d, res):
+            try:
+                f = d.select_folder_finish(res)
+            except GLib.Error:
+                return
+            if not f:
+                return
+            path = f.get_path()
+            conv = self.page.conv if self.page else None
+            if conv and not conv.get("history") and conv.get("mode") == "code":
+                conv["cwd"] = path
+                self.store.upsert(conv)
+                page = self.pages.pop(conv["id"], None)
+                if page:
+                    self.stack.remove(page)
+                self.open_conversation(conv["id"])
+            else:
+                self.new_conversation(path)
+        dlg.select_folder(self, None, done)
+
+    new_project = choose_folder
+
+    def add_dir(self):
+        if not self.page or self.page.conv.get("mode") != "code":
+            return
+        dlg = Gtk.FileDialog(title="Extra folder Claude can access")
 
         def done(d, res):
             try:
@@ -846,11 +2092,120 @@ class MainWindow(Adw.ApplicationWindow):
             except GLib.Error:
                 return
             if f and self.page:
-                self.page.conv["cwd"] = f.get_path()
+                dirs = self.page.conv.setdefault("add_dirs", [])
+                if f.get_path() not in dirs:
+                    dirs.append(f.get_path())
                 self.store.upsert(self.page.conv)
-                self.refresh_sidebar()
-                self.update_controls()
+                self.refresh_panel()
         dlg.select_folder(self, None, done)
+
+    def _remove_dir(self, d):
+        if self.page and d in self.page.conv.get("add_dirs", []):
+            self.page.conv["add_dirs"].remove(d)
+            self.store.upsert(self.page.conv)
+            self.refresh_panel()
+
+    def attach_file(self):
+        dlg = Gtk.FileDialog(title="Mention a file")
+        if self.page and self.page.conv.get("cwd") and os.path.isdir(self.page.conv["cwd"]):
+            dlg.set_initial_folder(Gio.File.new_for_path(self.page.conv["cwd"]))
+
+        def done(d, res):
+            try:
+                f = d.open_finish(res)
+            except GLib.Error:
+                return
+            if f:
+                path = f.get_path()
+                cwd = self.page.conv.get("cwd") if self.page else None
+                if cwd and path.startswith(cwd.rstrip("/") + "/"):
+                    path = os.path.relpath(path, cwd)
+                buf = self.entry.get_buffer()
+                buf.insert_at_cursor(f"@{path} ")
+                self.entry.grab_focus()
+        dlg.open(self, None, done)
+
+    def export_conversation(self):
+        if not self.page:
+            return
+        conv = self.page.conv
+        lines = [f"# {conv.get('title', 'Conversation')}", ""]
+        for h in conv.get("history", []):
+            if h["kind"] == "user":
+                lines += ["## Me", "", h["text"], ""]
+            elif h["kind"] == "assistant":
+                lines += ["## Claude", "", h["text"], ""]
+            elif h["kind"] == "tools":
+                lines += [f"- `{i.get('detail') or i['name']}`" for i in h["items"]] + [""]
+            elif h["kind"] == "info":
+                lines += [f"> {h['text']}", ""]
+        dlg = Gtk.FileDialog(title="Export conversation",
+                             initial_name=re.sub(r"[^\w-]+", "-",
+                                                 conv.get("title", "conversation"))[:50] + ".md")
+
+        def done(d, res):
+            try:
+                f = d.save_finish(res)
+            except GLib.Error:
+                return
+            if f:
+                with open(f.get_path(), "w", encoding="utf-8") as fh:
+                    fh.write("\n".join(lines))
+        dlg.save(self, None, done)
+
+    def show_shortcuts(self):
+        Gtk.AlertDialog(message="Keyboard shortcuts", detail=(
+            "Enter — send\nShift+Enter — new line\nEsc — stop Claude\n"
+            "Ctrl+N — new conversation\nCtrl+K — search\n"
+            "Ctrl+B — show/hide the sidebar")).show(self)
+
+    def show_about(self):
+        Gtk.AlertDialog(message="Claude for Linux", detail=(
+            "Unofficial desktop interface for Claude Code.\n"
+            "It uses the \"claude\" command installed on your computer.")).show(self)
+
+    def _load_account(self):
+        claude = find_claude()
+        if not claude:
+            return
+
+        def run():
+            try:
+                out = subprocess.run([claude, "auth", "status"], capture_output=True,
+                                     text=True, timeout=20, stdin=subprocess.DEVNULL).stdout
+                data = json.loads(out)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return
+            GLib.idle_add(self._on_account, data)
+        threading.Thread(target=run, daemon=True).start()
+
+    def _on_account(self, data):
+        self.account = data if isinstance(data, dict) else {}
+        plan = (self.account.get("subscriptionType") or self.account.get("plan")
+                or self.account.get("organizationName"))
+        if plan:
+            self._set_account_label(str(plan).capitalize())
+        elif not self.account.get("loggedIn", True):
+            self._set_account_label("Signed out")
+        return False
+
+    def _show_account(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin_top=6,
+                     margin_bottom=6, margin_start=8, margin_end=8)
+        a = self.account
+        vb.append(label(self.user_name, "sect"))
+        if a.get("email"):
+            vb.append(label(a["email"], ("dim", "small")))
+        state = "Signed in" if a.get("loggedIn") else (
+            "Signed out — run \"claude\" in a terminal" if a else "Unknown status")
+        vb.append(label(state, ("dim", "small")))
+        if a.get("authMethod"):
+            vb.append(label(f"Method: {a['authMethod']}", ("dim", "small")))
+        claude = find_claude()
+        vb.append(label(f"Command: {claude or 'not found'}", ("dim", "small"),
+                        ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=40))
+        self.account_pop.set_child(vb)
+        self.account_pop.popup()
 
     def _on_key(self, _ctrl, keyval, _code, state):
         if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and not (
@@ -868,31 +2223,30 @@ class MainWindow(Adw.ApplicationWindow):
             return
         buf.set_text("")
         self.page.send(text)
+        self.refresh_sidebar()
 
     def _warn_no_claude(self):
-        dlg = Adw.MessageDialog(
-            transient_for=self, heading="Claude Code introuvable",
-            body="Cette application utilise la commande « claude ».\n"
-                 "Installe-la puis connecte-toi une fois dans un terminal :\n\n"
-                 "curl -fsSL https://claude.ai/install.sh | bash\nclaude")
-        dlg.add_response("ok", "OK")
-        dlg.present()
+        Gtk.AlertDialog(message="Claude Code not found", detail=(
+            "This app uses the \"claude\" command.\n"
+            "Install it, then sign in once from a terminal:\n\n"
+            "curl -fsSL https://claude.ai/install.sh | bash\nclaude")).show(self)
         return False
 
 
 class ClaudeApp(Adw.Application):
     def __init__(self):
-        super().__init__(application_id=APP_ID,
-                         flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
 
     def do_startup(self):
         Adw.Application.do_startup(self)
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
         provider = Gtk.CssProvider()
-        provider.load_from_string(CSS) if hasattr(provider, "load_from_string") \
-            else provider.load_from_data(CSS.encode())
+        if hasattr(provider, "load_from_string"):
+            provider.load_from_string(CSS)
+        else:
+            provider.load_from_data(CSS.encode())
         Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(), provider,
-            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
 
     def do_activate(self):
         win = self.get_active_window() or MainWindow(self)

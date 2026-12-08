@@ -1,28 +1,39 @@
-# Claude GUI (Fedora / GTK4)
+# Claude GUI (Linux / GTK4)
 
-Interface graphique pour Claude Code. Elle pilote la commande `claude` en
-arrière-plan, donc elle utilise ta connexion existante (abonnement ou clé API).
+A desktop interface for Claude Code on Linux. It runs the `claude` command in
+the background, so it uses your existing login (subscription or API key).
 
-## Installation
+Unofficial project, not affiliated with Anthropic.
+
+![Screenshot](capture.png)
+
+## Install (Fedora)
 
 ```bash
 ./install.sh
 ```
 
-Prérequis : Claude Code installé et connecté une fois (`claude` dans un terminal).
+Requirement: Claude Code installed and signed in once (run `claude` in a terminal).
 
-## Utilisation
+## Usage
 
-- **Dossier** (en haut à gauche) : le projet dans lequel Claude travaille.
-  Il se fige après le premier message de la conversation.
-- **Modèle** et **mode de permission** : en haut à droite.
-  En mode « Demander », Claude ne peut pas modifier de fichiers ni lancer de
-  commandes non autorisées ; l'app te le signale, tu changes le mode et tu redemandes.
-- Entrée = envoyer, Maj+Entrée = nouvelle ligne, Échap = arrêter, Ctrl+N = nouvelle conversation.
-- Les conversations sont sauvegardées dans `~/.config/claude-gui/sessions.json`
-  et reprennent là où elles en étaient.
+- **Chat / Code** (buttons at the top of the sidebar): "Code" gives Claude access
+  to the project folder and its tools; "Chat" is a plain conversation with no tools.
+- **New, Search, Projects, Artifacts, Plugins, More**: new conversation, search through
+  history, recent folders, files created by Claude, installed MCP servers and plugins,
+  options menu.
+- **Right panel**: working folder (gear to change it, "+" to give access to an extra
+  folder), git repository, context usage, MCP connectors, and the files created or
+  edited in the conversation.
+- **Below the input box**: model, effort level and permission mode.
+  In "Ask" mode, Claude cannot edit files or run commands that are not already
+  allowed; the app tells you, you switch the mode and ask again.
+- Enter = send, Shift+Enter = new line, Esc = stop, Ctrl+N = new conversation,
+  Ctrl+K = search, Ctrl+B = hide the sidebar.
+- Conversations are saved in `~/.config/claude-gui/sessions.json` and resume where
+  they left off.
 
-## Désinstallation
+## Uninstall
 
 ```bash
 rm -rf ~/.local/share/claude-gui ~/.local/bin/claude-gui ~/.local/share/applications/io.github.claudegui.ClaudeGui.desktop ~/.config/claude-gui

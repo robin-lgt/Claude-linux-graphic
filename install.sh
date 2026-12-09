@@ -25,6 +25,13 @@ if [ "${1:-}" = "--uninstall" ]; then
   exit 0
 fi
 
+# Running the whole script with sudo would install for root, not for you.
+if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
+  warn "Don't run this script with sudo: run ./install.sh as yourself."
+  warn "It asks for your password itself when it installs packages."
+  exit 1
+fi
+
 # --- system packages -------------------------------------------------------
 SUDO=""
 if [ "$(id -u)" -ne 0 ]; then
@@ -100,7 +107,15 @@ say "Using $PY (GTK $GTKV)"
 # --- install the app -------------------------------------------------------
 say "Copying the app…"
 install -Dm644 "$DIR/claude_gui.py" "$SHARE/claude-gui/app/claude_gui.py"
-install -Dm644 "$DIR/data/$APP_ID.svg" "$SHARE/icons/hicolor/scalable/apps/$APP_ID.svg"
+# another program run with sudo may have left these folders owned by root
+for d in "$SHARE/icons" "$SHARE/applications" "$BIN"; do
+  if [ -e "$d" ] && [ ! -w "$d" ]; then
+    warn "$d belongs to $(stat -c %U "$d"), not to you. Fix it with:"
+    warn "    sudo chown -R $(id -un): $d"
+  fi
+done
+install -Dm644 "$DIR/data/$APP_ID.svg" "$SHARE/icons/hicolor/scalable/apps/$APP_ID.svg" \
+  2>/dev/null || warn "Could not install the app icon (the app still works)"
 mkdir -p "$BIN"
 # earlier versions used a symlink here and kept the script in $SHARE/claude-gui
 rm -f "$BIN/claude-gui" "$SHARE/claude-gui/claude_gui.py"

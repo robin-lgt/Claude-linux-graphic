@@ -5,6 +5,7 @@ Drives the `claude` command in headless mode (--print + stream-json),
 so it uses your existing Claude Code login (subscription or API key).
 """
 
+import glob
 import json
 import os
 import re
@@ -25,8 +26,16 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 APP_ID = "io.github.claudegui.ClaudeGui"
 CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "claude-gui")
-SESSIONS_FILE = os.path.join(CONFIG_DIR, "sessions.json")
+SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")      # per machine
+LEGACY_SESSIONS_FILE = os.path.join(CONFIG_DIR, "sessions.json")
+DEFAULT_DATA_DIR = os.path.join(GLib.get_user_data_dir(), "claude-gui")
 CHAT_DIR = os.path.join(GLib.get_user_data_dir(), "claude-gui", "chat")
+
+# Older GTK / libadwaita (Debian 12, Ubuntu 22.04…) lack some newer widgets:
+# fall back to the older APIs when needed. CLAUDE_GUI_LEGACY=1 forces them (for testing).
+_FORCE_LEGACY = os.environ.get("CLAUDE_GUI_LEGACY") == "1"
+HAS_FILE_DIALOG = hasattr(Gtk, "FileDialog") and not _FORCE_LEGACY
+HAS_ALERT_DIALOG = hasattr(Gtk, "AlertDialog") and not _FORCE_LEGACY
 
 # Palette
 BG_MAIN = "#191919"
@@ -381,6 +390,171 @@ def esc(text):
     return GLib.markup_escape_text(text or "", -1)
 
 
+def list_clear(listbox):
+    if hasattr(listbox, "remove_all") and not _FORCE_LEGACY:
+        listbox.remove_all()
+        return
+    clear(listbox)
+
+
+_KEEP = []  # keeps native file choosers alive while they are open
+
+
+def _native_chooser(parent, title, action, initial, name, cb):
+    dlg = Gtk.FileChooserNative.new(title, parent, action, None, None)
+    if initial and os.path.isdir(initial):
+        try:
+            dlg.set_current_folder(Gio.File.new_for_path(initial))
+        except (GLib.Error, TypeError):
+            pass
+    if name:
+        dlg.set_current_name(name)
+
+    def resp(d, r):
+        f = d.get_file() if r == Gtk.ResponseType.ACCEPT else None
+        d.destroy()
+        if d in _KEEP:
+            _KEEP.remove(d)
+        if f and f.get_path():
+            cb(f.get_path())
+    dlg.connect("response", resp)
+    _KEEP.append(dlg)
+    dlg.show()
+
+
+def _file_dialog(parent, title, initial, start, finish, cb, name=None):
+    dlg = Gtk.FileDialog(title=title)
+    if initial and os.path.isdir(initial):
+        dlg.set_initial_folder(Gio.File.new_for_path(initial))
+    if name:
+        dlg.set_initial_name(name)
+
+    def done(d, res):
+        try:
+            f = getattr(d, finish)(res)
+        except GLib.Error:
+            return
+        if f and f.get_path():
+            cb(f.get_path())
+    getattr(dlg, start)(parent, None, done)
+
+
+def pick_folder(parent, title, initial, cb):
+    if HAS_FILE_DIALOG:
+        _file_dialog(parent, title, initial, "select_folder", "select_folder_finish", cb)
+    else:
+        _native_chooser(parent, title, Gtk.FileChooserAction.SELECT_FOLDER, initial, None, cb)
+
+
+def pick_file(parent, title, initial, cb):
+    if HAS_FILE_DIALOG:
+        _file_dialog(parent, title, initial, "open", "open_finish", cb)
+    else:
+        _native_chooser(parent, title, Gtk.FileChooserAction.OPEN, initial, None, cb)
+
+
+def save_file(parent, title, name, cb):
+    if HAS_FILE_DIALOG:
+        _file_dialog(parent, title, None, "save", "save_finish", cb, name)
+    else:
+        _native_chooser(parent, title, Gtk.FileChooserAction.SAVE, None, name, cb)
+
+
+def alert(parent, heading, body="", buttons=("OK",), cancel=0, cb=None):
+    """Message box; cb(index of the button clicked)."""
+    if HAS_ALERT_DIALOG:
+        dlg = Gtk.AlertDialog(message=heading, detail=body, buttons=list(buttons),
+                              cancel_button=cancel, default_button=cancel)
+
+        def done(d, res):
+            try:
+                i = d.choose_finish(res)
+            except GLib.Error:
+                return
+            if cb:
+                cb(i)
+        dlg.choose(parent, None, done)
+        return
+    dlg = Gtk.MessageDialog(transient_for=parent, modal=True, text=heading,
+                            secondary_text=body or None)
+    for i, b in enumerate(buttons):
+        dlg.add_button(b, i)
+
+    def resp(d, r):
+        d.destroy()
+        if cb and r >= 0:
+            cb(r)
+    dlg.connect("response", resp)
+    dlg.present()
+
+
+def read_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def copy_if_newer(src, dst):
+    """Copies src over dst when dst is missing or older. Returns True if copied."""
+    try:
+        if os.path.exists(dst) and os.path.getmtime(dst) + 1 >= os.path.getmtime(src):
+            return False
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        tmp = os.path.join(os.path.dirname(dst), "." + os.path.basename(dst) + ".tmp")
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+        return True
+    except OSError:
+        return False
+
+
+# Claude Code keeps each session's transcript in
+# ~/.claude/projects/<folder path with every non-alphanumeric char as "-">/<id>.jsonl.
+# --resume needs that file on this machine, so the app copies it to and from its
+# own (possibly synced) data folder.
+
+def claude_config_dir():
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+
+
+def claude_project_dir(cwd):
+    return os.path.join(claude_config_dir(), "projects", re.sub(r"[^A-Za-z0-9]", "-", cwd))
+
+
+def find_local_transcript(sid, cwd):
+    path = os.path.join(claude_project_dir(cwd), sid + ".jsonl")
+    if os.path.exists(path):
+        return path
+    found = glob.glob(os.path.join(glob.escape(claude_config_dir()), "projects", "*",
+                                   glob.escape(sid) + ".jsonl"))
+    return found[0] if found else None
+
+
+def export_transcript(store, sid, cwd):
+    src = find_local_transcript(sid, cwd)
+    if src:
+        copy_if_newer(src, os.path.join(store.tx_dir, sid + ".jsonl"))
+
+
+def import_transcript(store, sid, cwd):
+    src = os.path.join(store.tx_dir, sid + ".jsonl")
+    if not os.path.exists(src):
+        return
+    dst = find_local_transcript(sid, cwd) or os.path.join(claude_project_dir(cwd),
+                                                          sid + ".jsonl")
+    copy_if_newer(src, dst)
+
+
 def short_path(p):
     home = os.path.expanduser("~")
     return "~" + p[len(home):] if p and p.startswith(home) else (p or "")
@@ -587,45 +761,150 @@ def group_summary(items):
 # --------------------------------------------------------------------------
 
 class SessionStore:
-    def __init__(self):
-        self.items = []
-        try:
-            with open(SESSIONS_FILE, encoding="utf-8") as f:
-                self.items = json.load(f)
-        except (OSError, ValueError):
-            self.items = []
-        for c in self.items:  # migrate the old format
-            c.setdefault("mode", "code")
-            c.setdefault("results", [])
-            c.setdefault("add_dirs", [])
-            hist = []
-            for h in c.get("history", []):
-                if h.get("kind") == "tool":
-                    hist.append({"kind": "tools", "items": [
-                        {"name": h.get("name", "tool"), "detail": h.get("summary", "")}]})
-                else:
-                    hist.append(h)
-            c["history"] = hist
+    """One JSON file per conversation, in a folder that can be synced between machines.
 
-    def save(self):
-        os.makedirs(CONFIG_DIR, exist_ok=True)
-        tmp = SESSIONS_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.items, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, SESSIONS_FILE)
+    <data dir>/conversations/<id>.json   the conversations shown in the app
+    <data dir>/transcripts/<session>.jsonl  copies of Claude Code's own transcripts
+    """
+
+    def __init__(self, data_dir):
+        self.set_dir(data_dir)
+
+    def set_dir(self, data_dir):
+        self.dir = data_dir
+        self.conv_dir = os.path.join(data_dir, "conversations")
+        self.tx_dir = os.path.join(data_dir, "transcripts")
+        os.makedirs(self.conv_dir, exist_ok=True)
+        os.makedirs(self.tx_dir, exist_ok=True)
+        self.items = []
+        self.mtimes = {}
+        self._migrate_legacy()
+        self.reload()
+
+    @staticmethod
+    def _normalize(c):
+        c.setdefault("mode", "code")
+        c.setdefault("results", [])
+        c.setdefault("add_dirs", [])
+        c.setdefault("sessions", [c["session_id"]] if c.get("session_id") else [])
+        hist = []
+        for h in c.get("history", []):
+            if h.get("kind") == "tool":  # format of the first version
+                hist.append({"kind": "tools", "items": [
+                    {"name": h.get("name", "tool"), "detail": h.get("summary", "")}]})
+            else:
+                hist.append(h)
+        c["history"] = hist
+        return c
+
+    def _migrate_legacy(self):
+        """The first versions kept everything in ~/.config/claude-gui/sessions.json."""
+        old = read_json(LEGACY_SESSIONS_FILE, None)
+        if not isinstance(old, list):
+            return
+        for c in old:
+            if isinstance(c, dict) and c.get("id") and c.get("history"):
+                path = self._path(c["id"])
+                if not os.path.exists(path):
+                    write_json(path, self._normalize(c))
+        try:
+            os.replace(LEGACY_SESSIONS_FILE, LEGACY_SESSIONS_FILE + ".migrated")
+        except OSError:
+            pass
+
+    def _path(self, cid):
+        return os.path.join(self.conv_dir, cid + ".json")
+
+    def reload(self, keep=()):
+        """Re-reads the folder. Returns the ids changed or deleted on disk since last read.
+
+        Conversations whose id is in `keep` (Claude is running in them) stay as they are.
+        """
+        found = {}
+        try:
+            names = os.listdir(self.conv_dir)
+        except OSError:
+            names = []
+        for name in names:
+            if not name.endswith(".json") or name.startswith("."):
+                continue
+            path = os.path.join(self.conv_dir, name)
+            c = read_json(path, None)
+            if not isinstance(c, dict) or not c.get("id"):
+                continue
+            try:
+                mt = os.path.getmtime(path)
+            except OSError:
+                continue
+            prev = found.get(c["id"])  # sync conflict copies: keep the most recent
+            if prev and prev[0].get("updated", 0) >= c.get("updated", 0):
+                continue
+            found[c["id"]] = (c, mt)
+
+        old = {c["id"]: c for c in self.items}
+        items, changed = [], []
+        for cid, (c, mt) in found.items():
+            if cid in old and (cid in keep or self.mtimes.get(cid) == mt):
+                items.append(old[cid])
+                continue
+            if cid in old:
+                changed.append(cid)
+            items.append(self._normalize(c))
+            self.mtimes[cid] = mt
+        for cid, c in old.items():
+            if cid in found:
+                continue
+            if not c.get("history") or cid in keep:  # not saved yet
+                items.append(c)
+            else:
+                changed.append(cid)
+                self.mtimes.pop(cid, None)
+        items.sort(key=lambda x: x.get("updated", 0), reverse=True)
+        self.items = items
+        return changed
 
     def get(self, local_id):
         return next((s for s in self.items if s["id"] == local_id), None)
 
     def upsert(self, conv):
-        if not self.get(conv["id"]):
+        for i, c in enumerate(self.items):
+            if c["id"] == conv["id"]:
+                self.items[i] = conv
+                break
+        else:
             self.items.insert(0, conv)
         self.items.sort(key=lambda s: s.get("updated", 0), reverse=True)
-        self.save()
+        if conv.get("history"):  # empty conversations are not written (nor synced)
+            try:
+                write_json(self._path(conv["id"]), conv)
+                self.mtimes[conv["id"]] = os.path.getmtime(self._path(conv["id"]))
+            except OSError as e:
+                print("claude-gui: cannot save conversation:", e, file=sys.stderr)
 
     def delete(self, local_id):
+        conv = self.get(local_id) or {}
         self.items = [s for s in self.items if s["id"] != local_id]
-        self.save()
+        self.mtimes.pop(local_id, None)
+        for name in os.listdir(self.conv_dir):
+            if name.startswith(local_id) and name.endswith(".json"):
+                try:
+                    os.remove(os.path.join(self.conv_dir, name))
+                except OSError:
+                    pass
+        for sid in conv.get("sessions", []):
+            try:
+                os.remove(os.path.join(self.tx_dir, sid + ".jsonl"))
+            except OSError:
+                pass
+
+
+def merge_folder(src, dst):
+    """Copies the files of src into dst, never replacing a more recent file."""
+    if not os.path.isdir(src) or os.path.abspath(src) == os.path.abspath(dst):
+        return
+    for name in os.listdir(src):
+        if not name.startswith("."):
+            copy_if_newer(os.path.join(src, name), os.path.join(dst, name))
 
 
 # --------------------------------------------------------------------------
@@ -904,7 +1183,7 @@ class ChatPage(Gtk.Overlay):
         code = self.conv.get("mode", "code") == "code"
         box.append(label("What are we building?" if code else "How can I help?",
                          "welcome", xalign=0.5))
-        sub = (f"Claude works in {short_path(self.conv.get('cwd', ''))}"
+        sub = (f"Claude works in {short_path(self.win.local_path(self.conv.get('cwd', '')))}"
                if code else "Plain chat, no access to your files")
         box.append(label(sub, ("dim", "title15"), xalign=0.5))
         self.welcome = box
@@ -985,9 +1264,12 @@ class ChatPage(Gtk.Overlay):
             os.makedirs(CHAT_DIR, exist_ok=True)
             cwd = CHAT_DIR
         else:
-            cwd = self.conv.get("cwd") or os.path.expanduser("~")
+            cwd = self.win.local_path(self.conv.get("cwd")) or os.path.expanduser("~")
         if not os.path.isdir(cwd):
-            self.add_info(f"Folder not found: {cwd}", True)
+            if chat:
+                self.add_info(f"Folder not found: {cwd}", True)
+            else:  # conversation started on another computer: ask where the project is here
+                self.win.locate_project(self.conv.get("cwd"), lambda: self.send(prompt))
             return
 
         self.add_user(prompt)
@@ -1007,13 +1289,18 @@ class ChatPage(Gtk.Overlay):
             if mode and mode != "default":
                 args += ["--permission-mode", mode]
             for d in self.conv.get("add_dirs", []):
-                args += ["--add-dir", d]
+                d = self.win.local_path(d)
+                if os.path.isdir(d):
+                    args += ["--add-dir", d]
         if self.conv.get("model"):
             args += ["--model", self.conv["model"]]
         if self.conv.get("effort"):
             args += ["--effort", self.conv["effort"]]
         if self.conv.get("session_id"):
             args += ["--resume", self.conv["session_id"]]
+            # the conversation may come from another computer: bring its transcript here
+            import_transcript(self.win.store, self.conv["session_id"], cwd)
+        self._run_cwd = cwd
 
         self.current_md = None
         self.current_group = None
@@ -1057,6 +1344,9 @@ class ChatPage(Gtk.Overlay):
 
         if t == "system" and ev.get("subtype") == "init":
             self.conv["session_id"] = ev.get("session_id") or self.conv.get("session_id")
+            sessions = self.conv.setdefault("sessions", [])
+            if self.conv["session_id"] and self.conv["session_id"] not in sessions:
+                sessions.append(self.conv["session_id"])
             if ev.get("model"):
                 self.conv["model_seen"] = ev["model"]
                 self.win.settings["last_model"] = ev["model"]
@@ -1155,6 +1445,10 @@ class ChatPage(Gtk.Overlay):
         self.conv["updated"] = time.time()
         self.set_busy(False)
         self.win.store.upsert(self.conv)
+        if self.conv.get("session_id"):
+            export_transcript(self.win.store, self.conv["session_id"],
+                              getattr(self, "_run_cwd", CHAT_DIR))
+        self.win.save_settings()
         self.win.refresh_sidebar()
         return False
 
@@ -1183,8 +1477,15 @@ class MainWindow(Adw.ApplicationWindow):
         super().__init__(application=app, title="Claude")
         self.add_css_class("claude")
         self.set_default_size(1440, 900)
-        self.store = SessionStore()
-        self.settings = {}
+        self.settings = read_json(SETTINGS_FILE, {})
+        if not isinstance(self.settings, dict):
+            self.settings = {}
+        data_dir = self.settings.get("data_dir") or DEFAULT_DATA_DIR
+        try:
+            self.store = SessionStore(data_dir)
+        except OSError:  # sync folder unavailable (unmounted drive…)
+            self._data_dir_error = data_dir
+            self.store = SessionStore(DEFAULT_DATA_DIR)
         self.pages = {}
         self.page = None
         self.mode = "code"
@@ -1232,6 +1533,13 @@ class MainWindow(Adw.ApplicationWindow):
         self._load_account()
         if not find_claude():
             GLib.idle_add(self._warn_no_claude)
+        if getattr(self, "_data_dir_error", None):
+            GLib.idle_add(lambda: alert(self, "Sync folder not available", (
+                f"{self._data_dir_error} cannot be opened, so the local folder is used "
+                "for now.")) and False)
+        # pick up conversations synced from other computers
+        self.connect("notify::is-active", lambda *_: self.is_active() and self.sync_reload())
+        GLib.timeout_add_seconds(30, self._periodic_reload)
 
     # ---- construction --------------------------------------------------
 
@@ -1286,6 +1594,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.more_pop = menu_popover([
             ("folder", "Change working folder…", self.choose_folder),
             ("share", "Export conversation…", self.export_conversation),
+            ("cloud", "Sync between computers…", self.choose_sync_folder),
             None,
             ("keyboard", "Keyboard shortcuts", self.show_shortcuts),
             ("info", "About", self.show_about),
@@ -1693,7 +2002,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def refresh_sidebar(self):
         self._sidebar_updating = True
-        self.listbox.remove_all()
+        list_clear(self.listbox)
         for conv in self.store.items:
             if conv.get("mode", "code") != self.mode:
                 continue
@@ -1740,7 +2049,7 @@ class MainWindow(Adw.ApplicationWindow):
         pop = menu_popover([
             ("pencil", "Rename", lambda: self._rename(cid, anchor)),
             ("folder", "Open folder", lambda: open_path(
-                (self.store.get(cid) or {}).get("cwd") or CHAT_DIR)),
+                self.local_path((self.store.get(cid) or {}).get("cwd")) or CHAT_DIR)),
             None,
             ("trash", "Delete", lambda: self._confirm_delete(cid)),
         ], anchor)
@@ -1772,18 +2081,8 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _confirm_delete(self, cid):
         conv = self.store.get(cid)
-        dlg = Gtk.AlertDialog(message="Delete this conversation?",
-                              detail=(conv or {}).get("title", ""),
-                              buttons=["Cancel", "Delete"], cancel_button=0,
-                              default_button=0)
-
-        def done(d, res):
-            try:
-                if d.choose_finish(res) == 1:
-                    self.delete_conversation(cid)
-            except GLib.Error:
-                pass
-        dlg.choose(self, None, done)
+        alert(self, "Delete this conversation?", (conv or {}).get("title", ""),
+              ("Cancel", "Delete"), 0, lambda i: i == 1 and self.delete_conversation(cid))
 
     # ---- panels --------------------------------------------------------
 
@@ -1877,7 +2176,7 @@ class MainWindow(Adw.ApplicationWindow):
         if code:
             gear = icon_button("gear", "Change working folder", 17, FG)
             gear.connect("clicked", lambda *_: self.choose_folder())
-            cwd = conv.get("cwd", "")
+            cwd = self.local_path(conv.get("cwd", ""))
             item_row("folder", os.path.basename(cwd.rstrip("/")) or "/", cwd, gear)
             repo = git_repo_name(cwd) if cwd else None
             add = icon_button("plus", "Add a folder to the session", 17, FG)
@@ -1949,7 +2248,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _fill_search(self):
         q = self.search_entry.get_text().strip().lower()
-        self.search_list.remove_all()
+        list_clear(self.search_list)
         for c in self.store.items:
             if not c.get("history"):
                 continue
@@ -1962,14 +2261,15 @@ class MainWindow(Adw.ApplicationWindow):
             col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
             col.append(label(c.get("title", ""), "title15", ellipsize=Pango.EllipsizeMode.END))
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(c.get("updated", 0)))
-            where = "Chat" if c.get("mode") == "chat" else short_path(c.get("cwd", ""))
+            where = ("Chat" if c.get("mode") == "chat"
+                     else short_path(self.local_path(c.get("cwd", ""))))
             col.append(label(f"{where} · {when}", ("dim", "small"),
                              ellipsize=Pango.EllipsizeMode.MIDDLE))
             row.set_child(col)
             self.search_list.append(row)
 
     def _fill_projects(self):
-        self.projects_list.remove_all()
+        list_clear(self.projects_list)
         projects = {}
         for c in self.store.items:
             if c.get("mode") == "code" and c.get("cwd") and c.get("history"):
@@ -1997,7 +2297,7 @@ class MainWindow(Adw.ApplicationWindow):
             self.projects_list.append(row)
 
     def _fill_artifacts(self):
-        self.artifacts_list.remove_all()
+        list_clear(self.artifacts_list)
         seen = []
         for c in self.store.items:
             for r in c.get("results", []):
@@ -2054,19 +2354,8 @@ class MainWindow(Adw.ApplicationWindow):
     def choose_folder(self):
         if not self.page:
             return
-        dlg = Gtk.FileDialog(title="Claude's working folder")
-        cwd = self.page.conv.get("cwd")
-        if cwd and os.path.isdir(cwd):
-            dlg.set_initial_folder(Gio.File.new_for_path(cwd))
 
-        def done(d, res):
-            try:
-                f = d.select_folder_finish(res)
-            except GLib.Error:
-                return
-            if not f:
-                return
-            path = f.get_path()
+        def done(path):
             conv = self.page.conv if self.page else None
             if conv and not conv.get("history") and conv.get("mode") == "code":
                 conv["cwd"] = path
@@ -2077,27 +2366,24 @@ class MainWindow(Adw.ApplicationWindow):
                 self.open_conversation(conv["id"])
             else:
                 self.new_conversation(path)
-        dlg.select_folder(self, None, done)
+        pick_folder(self, "Claude's working folder",
+                    self.local_path(self.page.conv.get("cwd")), done)
 
     new_project = choose_folder
 
     def add_dir(self):
         if not self.page or self.page.conv.get("mode") != "code":
             return
-        dlg = Gtk.FileDialog(title="Extra folder Claude can access")
 
-        def done(d, res):
-            try:
-                f = d.select_folder_finish(res)
-            except GLib.Error:
-                return
-            if f and self.page:
+        def done(path):
+            if self.page:
                 dirs = self.page.conv.setdefault("add_dirs", [])
-                if f.get_path() not in dirs:
-                    dirs.append(f.get_path())
+                if path not in dirs:
+                    dirs.append(path)
                 self.store.upsert(self.page.conv)
                 self.refresh_panel()
-        dlg.select_folder(self, None, done)
+        pick_folder(self, "Extra folder Claude can access",
+                    self.local_path(self.page.conv.get("cwd")), done)
 
     def _remove_dir(self, d):
         if self.page and d in self.page.conv.get("add_dirs", []):
@@ -2106,24 +2392,14 @@ class MainWindow(Adw.ApplicationWindow):
             self.refresh_panel()
 
     def attach_file(self):
-        dlg = Gtk.FileDialog(title="Mention a file")
-        if self.page and self.page.conv.get("cwd") and os.path.isdir(self.page.conv["cwd"]):
-            dlg.set_initial_folder(Gio.File.new_for_path(self.page.conv["cwd"]))
+        cwd = self.local_path(self.page.conv.get("cwd")) if self.page else None
 
-        def done(d, res):
-            try:
-                f = d.open_finish(res)
-            except GLib.Error:
-                return
-            if f:
-                path = f.get_path()
-                cwd = self.page.conv.get("cwd") if self.page else None
-                if cwd and path.startswith(cwd.rstrip("/") + "/"):
-                    path = os.path.relpath(path, cwd)
-                buf = self.entry.get_buffer()
-                buf.insert_at_cursor(f"@{path} ")
-                self.entry.grab_focus()
-        dlg.open(self, None, done)
+        def done(path):
+            if cwd and path.startswith(cwd.rstrip("/") + "/"):
+                path = os.path.relpath(path, cwd)
+            self.entry.get_buffer().insert_at_cursor(f"@{path} ")
+            self.entry.grab_focus()
+        pick_file(self, "Mention a file", cwd, done)
 
     def export_conversation(self):
         if not self.page:
@@ -2139,30 +2415,142 @@ class MainWindow(Adw.ApplicationWindow):
                 lines += [f"- `{i.get('detail') or i['name']}`" for i in h["items"]] + [""]
             elif h["kind"] == "info":
                 lines += [f"> {h['text']}", ""]
-        dlg = Gtk.FileDialog(title="Export conversation",
-                             initial_name=re.sub(r"[^\w-]+", "-",
-                                                 conv.get("title", "conversation"))[:50] + ".md")
 
-        def done(d, res):
-            try:
-                f = d.save_finish(res)
-            except GLib.Error:
-                return
-            if f:
-                with open(f.get_path(), "w", encoding="utf-8") as fh:
-                    fh.write("\n".join(lines))
-        dlg.save(self, None, done)
+        def done(path):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines))
+        name = re.sub(r"[^\w-]+", "-", conv.get("title", "conversation"))[:50] + ".md"
+        save_file(self, "Export conversation", name, done)
 
     def show_shortcuts(self):
-        Gtk.AlertDialog(message="Keyboard shortcuts", detail=(
+        alert(self, "Keyboard shortcuts", (
             "Enter — send\nShift+Enter — new line\nEsc — stop Claude\n"
             "Ctrl+N — new conversation\nCtrl+K — search\n"
-            "Ctrl+B — show/hide the sidebar")).show(self)
+            "Ctrl+B — show/hide the sidebar"))
 
     def show_about(self):
-        Gtk.AlertDialog(message="Claude for Linux", detail=(
+        alert(self, "Claude for Linux", (
             "Unofficial desktop interface for Claude Code.\n"
-            "It uses the \"claude\" command installed on your computer.")).show(self)
+            "It uses the \"claude\" command installed on your computer.\n\n"
+            f"Conversations are stored in {short_path(self.store.dir)}"))
+
+    # ---- storage & sync ------------------------------------------------
+
+    def save_settings(self):
+        try:
+            write_json(SETTINGS_FILE, self.settings)
+        except OSError:
+            pass
+
+    def local_path(self, path):
+        """Where a project folder (as recorded in a conversation) is on this computer."""
+        if not path:
+            return path
+        return self.settings.get("path_map", {}).get(path, path)
+
+    def locate_project(self, path, then):
+        name = os.path.basename(path.rstrip("/")) or path
+
+        def chosen(new):
+            mapping = self.settings.setdefault("path_map", {})
+            if new == path:
+                mapping.pop(path, None)
+            else:
+                mapping[path] = new
+            self.save_settings()
+            self.refresh_panel()
+            then()
+
+        alert(self, "Project folder not found", (
+            f"This conversation works in {path}, which does not exist on this computer.\n\n"
+            f"Where is the \"{name}\" project here? The app will remember it."),
+            ("Cancel", "Choose folder…"), 0,
+            lambda i: i == 1 and pick_folder(self, f"Where is \"{name}\" on this computer?",
+                                             os.path.expanduser("~"), chosen))
+
+    def _periodic_reload(self):
+        if self.is_active():
+            self.sync_reload()
+        return True
+
+    def sync_reload(self):
+        busy = {cid for cid, p in self.pages.items() if p.busy}
+        before = [c["id"] for c in self.store.items]
+        changed = self.store.reload(keep=busy)
+        if not changed and before == [c["id"] for c in self.store.items]:
+            return False
+        reopen = None
+        for cid in changed:
+            page = self.pages.pop(cid, None)
+            if page:
+                self.stack.remove(page)
+                if self.page is page:
+                    self.page = None
+                    reopen = cid
+        self.refresh_sidebar()
+        if reopen:
+            if self.store.get(reopen):
+                self.open_conversation(reopen)
+            else:
+                convs = [c for c in self.store.items if c.get("mode") == self.mode]
+                if convs:
+                    self.open_conversation(convs[0]["id"])
+                else:
+                    self.new_conversation()
+        elif self.view != "chat":
+            self.show_view(self.view)
+        return False
+
+    def choose_sync_folder(self):
+        cur = self.store.dir
+        body = (f"Conversations are stored in:\n{cur}\n\n"
+                "To find them on all your computers, pick a folder kept in sync by a sync "
+                "tool (Nextcloud, Syncthing, Dropbox, Google Drive, a network share…), then "
+                "pick the same folder in this app on every computer.\n\n"
+                "Your current conversations are copied into the new folder.")
+        buttons = ["Cancel", "Choose folder…"]
+        if os.path.abspath(cur) != os.path.abspath(DEFAULT_DATA_DIR):
+            buttons.append("Back to local folder")
+
+        def answer(i):
+            if i == 1:
+                pick_folder(self, "Folder to store conversations in", os.path.expanduser("~"),
+                            self.set_data_dir)
+            elif i == 2:
+                self.set_data_dir(DEFAULT_DATA_DIR)
+        alert(self, "Sync between computers", body, buttons, 0, answer)
+
+    def set_data_dir(self, path):
+        if os.path.abspath(path) == os.path.abspath(self.store.dir):
+            return
+        if any(p.busy for p in self.pages.values()):
+            alert(self, "Claude is still working", "Wait for it to finish, then try again.")
+            return
+        old = self.store
+        try:
+            for sub in ("conversations", "transcripts"):
+                os.makedirs(os.path.join(path, sub), exist_ok=True)
+                merge_folder(os.path.join(old.dir, sub), os.path.join(path, sub))
+            self.store = SessionStore(path)
+        except OSError as e:
+            alert(self, "Cannot use this folder", str(e))
+            return
+        self.settings["data_dir"] = path
+        self.save_settings()
+        for page in list(self.pages.values()):
+            self.stack.remove(page)
+        self.pages.clear()
+        self.page = None
+        self.refresh_sidebar()
+        convs = [c for c in self.store.items if c.get("mode") == self.mode]
+        if convs:
+            self.open_conversation(convs[0]["id"])
+        else:
+            self.new_conversation()
+        alert(self, "Sync folder set", (
+            f"Conversations are now stored in {path}.\n\n"
+            "On your other computers, choose this same folder in More → Sync between "
+            "computers."))
 
     def _load_account(self):
         claude = find_claude()
@@ -2204,6 +2592,8 @@ class MainWindow(Adw.ApplicationWindow):
         claude = find_claude()
         vb.append(label(f"Command: {claude or 'not found'}", ("dim", "small"),
                         ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=40))
+        vb.append(label(f"Conversations: {short_path(self.store.dir)}", ("dim", "small"),
+                        ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=40))
         self.account_pop.set_child(vb)
         self.account_pop.popup()
 
@@ -2226,25 +2616,30 @@ class MainWindow(Adw.ApplicationWindow):
         self.refresh_sidebar()
 
     def _warn_no_claude(self):
-        Gtk.AlertDialog(message="Claude Code not found", detail=(
+        alert(self, "Claude Code not found", (
             "This app uses the \"claude\" command.\n"
             "Install it, then sign in once from a terminal:\n\n"
-            "curl -fsSL https://claude.ai/install.sh | bash\nclaude")).show(self)
+            "curl -fsSL https://claude.ai/install.sh | bash\nclaude"))
         return False
 
 
 class ClaudeApp(Adw.Application):
     def __init__(self):
-        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        flags = getattr(Gio.ApplicationFlags, "DEFAULT_FLAGS", Gio.ApplicationFlags.FLAGS_NONE)
+        super().__init__(application_id=APP_ID, flags=flags)
 
     def do_startup(self):
         Adw.Application.do_startup(self)
         Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        Gtk.Window.set_default_icon_name(APP_ID)
         provider = Gtk.CssProvider()
-        if hasattr(provider, "load_from_string"):
+        if hasattr(provider, "load_from_string"):  # GTK >= 4.12
             provider.load_from_string(CSS)
         else:
-            provider.load_from_data(CSS.encode())
+            try:
+                provider.load_from_data(CSS.encode())
+            except TypeError:  # GTK 4.10 signature
+                provider.load_from_data(CSS, -1)
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
 
